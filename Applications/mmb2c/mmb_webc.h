@@ -54,22 +54,8 @@
 static int mm_webc_fd = -1;
 static signed char mm_webc_eof;
 
-/*	The polling pause.  mm_pause under 100 ms SPINS (usleep's
- *	decisecond floor), and a spinning process starves the kernel's
- *	TLS receive: measured on the board, a hot O_NDELAY loop saw
- *	NOTHING for 30 s (6.5 M polls) where a blocking read got the
- *	reply - fast responses squeak through, slow ones never arrive.
- *	So: spin only through a short fast-response window, then REALLY
- *	sleep in decisecond steps, which hands the machine to the pump
- *	(and to every other process - 30 s of spin was hostile anyway).
- */
-MMG_FN void mmw_poll_pause(unsigned long t0)
-{
-	if (MMN_SINCE(t0) < 250000UL)
-		mm_pause(2.0);
-	else
-		mm_pause(100.0);
-}
+/*	mmw_poll_pause, the polling pause every wait here uses, is in
+ *	mmb_net.h: the server's send needs it too. */
 
 MMG_FN void mmg_webc_close(void)
 {
