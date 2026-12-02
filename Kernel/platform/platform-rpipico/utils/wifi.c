@@ -144,6 +144,23 @@ static int status(int verbose)
     return st.link == 3 ? 0 : 1;
 }
 
+/* auth as written: one digit 0-3 and nothing after it but spaces or a
+ * CR (a file edited on a PC), else -1.  It was atoi, which took
+ * "wpa2" as 0 - open - and the join then failed with nothing to say
+ * why (#52). */
+static int authval(const char *s)
+{
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (*s < '0' || *s > '3')
+        return -1;
+    if (s[1] && s[1] != ' ' && s[1] != '\t' && s[1] != '\r')
+        return -1;
+    return *s - '0';
+}
+
+#define AUTHS "0 open, 1 WPA-TKIP, 2 WPA2-AES, 3 mixed"
+
 /* Read "ssid key [auth]" out of the credentials file.
  *
  * A line at a time, because the file is mostly comment: the shipped
@@ -200,7 +217,16 @@ static int readconf(const char *path, struct net_join *j)
     if (p)
         *p++ = 0;
     strncpy(j->key, q, sizeof(j->key) - 1);
-    j->auth = p ? (uint8_t)atoi(p) : 2;
+    if (p) {
+        int a = authval(p);
+
+        if (a < 0) {
+            fprintf(stderr, "%s: auth must be " AUTHS "\n", path);
+            return -1;
+        }
+        j->auth = (uint8_t)a;
+    } else
+        j->auth = 2;
     return 0;
 }
 
@@ -263,7 +289,16 @@ int main(int argc, char *argv[])
     } else if (argc >= 3) {
         strncpy(j.ssid, argv[1], sizeof(j.ssid) - 1);
         strncpy(j.key, argv[2], sizeof(j.key) - 1);
-        j.auth = argc > 3 ? (uint8_t)atoi(argv[3]) : 2;
+        j.auth = 2;
+        if (argc > 3) {
+            int a = authval(argv[3]);
+
+            if (a < 0) {
+                fprintf(stderr, "wifi: auth must be " AUTHS "\n");
+                return 1;
+            }
+            j.auth = (uint8_t)a;
+        }
     } else {
         fprintf(stderr, "usage: wifi [ssid key [auth] | -f [file] | down]\n");
         return 1;

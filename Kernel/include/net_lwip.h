@@ -96,6 +96,8 @@ int netlw_tcp_listen(uint8_t slot);
 int netlw_tcp_send(uint8_t slot, const void *buf, uint16_t len);
 int netlw_tcp_recv(uint8_t slot, void *buf, uint16_t max);
 void netlw_tcp_close(uint8_t slot);
+/* shutdown(SHUT_WR): our FIN, the receive side left open */
+int netlw_tcp_shutdown(uint8_t slot);
 
 /*
  *	Provided by net_lwip.c and called from the platform's poll

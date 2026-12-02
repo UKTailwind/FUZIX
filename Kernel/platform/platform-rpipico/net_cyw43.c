@@ -396,6 +396,7 @@ static struct lwsock {
     uint8_t kind;
     uint8_t tls;                /* an altcp_tls connection */
     uint8_t listener;           /* altcp has no state field to ask */
+    struct altcp_tls_config *cfg;   /* the TLS config its session uses */
     union {
         struct {
             struct udpq q[UDPQ];
@@ -412,6 +413,7 @@ static struct lwsock {
  * layer frees a socket without caring which it was.
  */
 void netlw_tcp_close(uint8_t slot);
+static void tls_release(struct lwsock *l);
 
 void netlw_free(uint8_t slot)
 {
@@ -440,8 +442,15 @@ void netlw_free(uint8_t slot)
         if (l->pcb)
             netlw_tcp_close(slot);
     }
+    /* The session is gone by now - altcp_close and altcp_abort free
+       it at once - so its TLS config can be let go. */
+    tls_release(l);
     l->pcb = NULL;
     l->kind = LW_FREE;
+    /* Nothing of this socket may survive into the next one in the
+       slot: a stale tls let SIOCTLSHOST at a UDP pcb (#48). */
+    l->tls = 0;
+    l->listener = 0;
 }
 
 int netlw_isup(void)
@@ -490,6 +499,9 @@ int netlw_udp_new(uint8_t slot)
     if (l->pcb == NULL)
         return NETLW_NOMEM;
     l->kind = LW_UDP;
+    l->tls = 0;
+    l->listener = 0;
+    l->cfg = NULL;
     l->u.head = l->u.tail = 0;
     udp_recv(l->pcb, udp_rx, (void *)(uintptr_t)slot);
     return NETLW_OK;
@@ -562,13 +574,6 @@ int netlw_udp_recv(uint8_t slot, void *buf, uint16_t max,
 }
 
 /*
- *
- *	Receive data is NOT copied anywhere on arrival: the pbufs are
- *	chained onto the socket and stay there, in PSRAM, until userland
- *	reads them.  tcp_recved() is called as those bytes are consumed
- *	and not before, so lwIP's receive window closes when a program
-
-/*
  *	Raw sockets.  The queue is the datagram one - a raw socket is a
  *	datagram socket with the protocol number in place of a port - so
  *	the only new code is the callback and the two ends of it.
@@ -601,6 +606,9 @@ int netlw_raw_new(uint8_t slot, uint8_t proto)
     if (l->pcb == NULL)
         return NETLW_NOMEM;
     l->kind = LW_RAW;
+    l->tls = 0;
+    l->listener = 0;
+    l->cfg = NULL;
     l->u.head = l->u.tail = 0;
     raw_bind(l->pcb, IP_ANY_TYPE);
     raw_recv(l->pcb, raw_rx, (void *)(uintptr_t)slot);
@@ -755,6 +763,8 @@ static err_t tcp_acc(void *arg, struct altcp_pcb *newpcb, err_t err)
     lwsock[slot].t.rx = NULL;
     lwsock[slot].t.off = 0;
     lwsock[slot].listener = 0;
+    lwsock[slot].tls = 0;       /* listeners are plain TCP */
+    lwsock[slot].cfg = NULL;
     tcp_arm((unsigned)slot, newpcb);
     netlw_wake((uint8_t)listener);
     return ERR_OK;
@@ -793,6 +803,7 @@ int netlw_tcp_new(uint8_t slot)
     l->t.off = 0;
     l->tls = 0;
     l->listener = 0;
+    l->cfg = NULL;
     /* Every TCP socket, because no program can ask for it: Fuzix has
        no setsockopt.  Without it a server cannot rebind its port until
        the last connection leaves TIME_WAIT, two minutes later.  See
@@ -838,8 +849,48 @@ int netlw_tls_new(uint8_t slot)
     l->t.off = 0;
     l->tls = 1;
     l->listener = 0;
+    l->cfg = tls_config;
     tcp_arm(slot, pcb);
+    /*
+     *	The TLS layer's own poll, every second (#52).  altcp_tls_mbedtls
+     *	retries a decrypt whose pbuf_alloc failed, and flushes output
+     *	mbedtls could not hand to TCP, only from the next receive or
+     *	from altcp_mbedtls_lower_poll - and it registers that only when
+     *	someone calls altcp_poll on the TLS pcb.  Without it a heap
+     *	shortage with nothing more in flight stalled the socket for
+     *	good.  No poll function of ours: the layer's is the point.
+     */
+    altcp_poll(pcb, NULL, 2);
     return NETLW_OK;
+}
+
+/*
+ *	A TLS config is freed only when nothing uses it (#50).
+ *	altcp_tls_free_config is not counted, and every session holds a
+ *	pointer into the config it was made with (mbedtls_ssl_setup), so
+ *	freeing one that netlw_tls_ca has just replaced pulled it from
+ *	under every open session.  The count is the sockets whose cfg it
+ *	is; a session is freed when its socket is (netlw_tcp_close), so
+ *	the last one out frees a config that is no longer current.
+ */
+static void tls_retire(struct altcp_tls_config *cfg)
+{
+    unsigned i;
+
+    if (cfg == NULL || cfg == tls_config)
+        return;
+    for (i = 0; i < NETLW_NSOCKET; i++)
+        if (lwsock[i].cfg == cfg)
+            return;
+    altcp_tls_free_config(cfg);
+}
+
+static void tls_release(struct lwsock *l)
+{
+    struct altcp_tls_config *cfg = l->cfg;
+
+    l->cfg = NULL;
+    tls_retire(cfg);
 }
 
 /*
@@ -853,7 +904,10 @@ int netlw_tls_host(uint8_t slot, const char *name)
     struct lwsock *l = lwsock + slot;
     mbedtls_ssl_context *ssl;
 
-    if (l->pcb == NULL || !l->tls)
+    /* A TLS client socket and nothing else: altcp_tls_context() takes
+       the pcb as an altcp_tls one, and given a UDP or raw pcb it
+       hands mbedtls a pointer into that instead (#48). */
+    if (l->pcb == NULL || l->kind != LW_TCP || !l->tls || l->listener)
         return NETLW_INUSE;
     ssl = altcp_tls_context(l->pcb);
     if (ssl == NULL)
@@ -867,19 +921,21 @@ int netlw_tls_host(uint8_t slot, const char *name)
  *	Load a CA bundle, in PEM (with a NUL on the end) or DER.  The
  *	kernel cannot read files, so userland hands over the bytes.
  *	Replaces the shared config, so it takes effect on the next
- *	connection rather than on any that is already open.
+ *	connection rather than on any that is already open - and the old
+ *	one is freed only when the last session using it has gone
+ *	(tls_retire), not here.
  */
 int netlw_tls_ca(const void *ca, unsigned len)
 {
-    struct altcp_tls_config *cfg;
+    struct altcp_tls_config *cfg, *old;
 
     /* len 0: forget the bundle and go back to encrypted-but-not
        authenticated, which is MMBasic's WEB TLS NOVERIFY. */
     if (ca == NULL || len == 0) {
-        if (tls_config)
-            altcp_tls_free_config(tls_config);
+        old = tls_config;
         tls_config = NULL;
         tls_verify = 0;
+        tls_retire(old);
         return NETLW_OK;
     }
 
@@ -912,10 +968,10 @@ int netlw_tls_ca(const void *ca, unsigned len)
     mbedtls_ssl_conf_authmode((mbedtls_ssl_config *)cfg,
                               MBEDTLS_SSL_VERIFY_REQUIRED);
 
-    if (tls_config)
-        altcp_tls_free_config(tls_config);
+    old = tls_config;
     tls_config = cfg;
     tls_verify = 1;
+    tls_retire(old);
     return NETLW_OK;
 }
 
@@ -996,6 +1052,24 @@ int netlw_tcp_send(uint8_t slot, const void *buf, uint16_t len)
         return 0;               /* window full: the caller sleeps */
     if (len > room)
         len = room;
+    /*
+     *	ONE TLS RECORD A CALL (#47).  mbedtls_ssl_write takes at most a
+     *	record's payload - MBEDTLS_SSL_OUT_CONTENT_LEN, 2048 here - and
+     *	given more writes that much and says so.  altcp_mbedtls_write
+     *	assumes "either everything sent or error" and asserts on the
+     *	rest, and an lwIP assert here is panic().  altcp_sndbuf does not
+     *	stop it: it caps at the record size only with
+     *	MBEDTLS_SSL_MAX_FRAGMENT_LENGTH, which this build leaves out.
+     *	write() may be partial, so the caller comes back for the rest.
+     */
+    if (l->tls) {
+        mbedtls_ssl_context *ssl = altcp_tls_context(pcb);
+        int max = ssl ? mbedtls_ssl_get_max_out_record_payload(ssl)
+                      : MBEDTLS_SSL_OUT_CONTENT_LEN;
+
+        if (max > 0 && len > (uint16_t)max)
+            len = (uint16_t)max;
+    }
     /* COPY: buf is the caller's, and on this platform that means a
        user address which may be swapped out before the segment is
        acknowledged.  Under TLS it must be copied anyway - the bytes
@@ -1078,6 +1152,30 @@ void netlw_tcp_close(uint8_t slot)
     altcp_err(pcb, NULL);
     if (altcp_close(pcb) != ERR_OK)
         altcp_abort(pcb);       /* no memory to send FIN: hang up */
+}
+
+/*
+ *	shutdown(SHUT_WR): send our FIN and go on receiving - the half
+ *	close a client uses to say "that was the whole request" (#52).
+ *	The send side only: lwIP's shut_rx frees what is queued, and both
+ *	together are a close, which would free the pcb under the socket.
+ *	The read side is the socket layer's (SI_SHUTR in net_lwip.c).
+ *	Under TLS the FIN goes without a close_notify, as a close does.
+ */
+int netlw_tcp_shutdown(uint8_t slot)
+{
+    struct lwsock *l = lwsock + slot;
+
+    if (l->pcb == NULL || l->listener)
+        return NETLW_RESET;
+    switch (altcp_shutdown(l->pcb, 0, 1)) {
+    case ERR_OK:
+        return NETLW_OK;
+    case ERR_MEM:
+        return NETLW_NOMEM;
+    default:
+        return NETLW_RESET;     /* not connected */
+    }
 }
 
 void netlw_peer(uint8_t slot, uint32_t *ip, uint16_t *port)

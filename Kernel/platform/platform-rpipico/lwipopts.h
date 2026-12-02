@@ -58,14 +58,19 @@
 extern unsigned char pc3_lwip_heap[];
 #define LWIP_RAM_HEAP_POINTER       pc3_lwip_heap
 
-/* 64K, where the SRAM version could afford 4K.  With MEMP_MEM_MALLOC
-   this one heap now serves pbufs, PCBs and TCP segments, so it has to
-   be big enough for all of them at once - and out here it is 0.8% of
-   the PSRAM, against 19% of the process pool if it were in SRAM.
+/* Hundreds of K, where the SRAM version could afford 4K.  With
+   MEMP_MEM_MALLOC this one heap now serves pbufs, PCBs and TCP
+   segments, so it has to be big enough for all of them at once - and
+   out here 64K was 0.8% of the PSRAM, where in SRAM it would have
+   been 19% of the process pool.
    The MEMP_NUM_* limits below stop applying once the pools come from
    the heap; they are kept as documentation of the intended shape and
-   as the numbers to restore if this ever has to go back to SRAM. */
-#define MEM_SIZE                    (128 * 1024)
+   as the numbers to restore if this ever has to go back to SRAM.
+   256K since TCP_WND grew to hold a TLS record (#46): a socket that
+   is read slowly can now hold 23K of received pbufs, on top of a TLS
+   session's 40K.  Still 3% of the PSRAM, and psram_static_len() moves
+   the block device and the arena up to make room. */
+#define MEM_SIZE                    (256 * 1024)
 
 /*
  * TLS.
@@ -78,9 +83,10 @@ extern unsigned char pc3_lwip_heap[];
  *
  * MEM_SIZE is now the TLS budget as well as the packet budget, because
  * altcp_tls installs its own mbedtls allocator over lwIP's heap.  One
- * session with a 16K record buffer peaks around 40K; 128K leaves room
- * for a certificate chain being parsed at the same time, and it is in
- * PSRAM, where 128K is 1.6% of what is there.
+ * session with a 16K record buffer peaks around 40K; MEM_SIZE leaves
+ * room for a certificate chain being parsed at the same time, and for
+ * the receive windows (TCP_WND below), and it is in PSRAM, where 256K
+ * is 3% of what is there.
  */
 #define LWIP_ALTCP                  1
 #define LWIP_ALTCP_TLS              1
@@ -170,7 +176,21 @@ extern unsigned char pc3_lwip_heap[];
 
 #define PBUF_POOL_SIZE              16
 #define TCP_MSS                     1460
-#define TCP_WND                     (4 * TCP_MSS)
+/*
+ * The receive window has to hold a whole TLS record (#46).  mbedtls
+ * decrypts only complete records - up to 16,384 bytes of data, 16,413
+ * on the wire with AES-GCM - and altcp_tls_mbedtls opens the window
+ * again for a record only once it has decrypted it (the overhead) and
+ * the program has read it (the data).  At 4 x MSS, 5,840 bytes, a
+ * full-size record could never all arrive, so the window never opened
+ * and the download stopped for good at the first one; servers move to
+ * full-size records once a connection is under way.  16 x MSS is
+ * 23,360, a record and room to spare, and under 64K so no window
+ * scaling.  lwIP's check against PBUF_POOL_SIZE does not apply with
+ * MEMP_MEM_MALLOC; the heap pays instead, so MEM_SIZE above is sized
+ * for it.
+ */
+#define TCP_WND                     (16 * TCP_MSS)
 #define TCP_SND_BUF                 (4 * TCP_MSS)
 #define TCP_SND_QUEUELEN            ((4 * TCP_SND_BUF + TCP_MSS - 1) / TCP_MSS)
 #define MEMP_NUM_TCP_SEG            32

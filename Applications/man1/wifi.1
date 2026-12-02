@@ -37,7 +37,10 @@ Disconnect.
 .B /etc/wifi.conf
 holds one line of three fields: the SSID, the key, and the
 authentication type \- 0 open, 1 WPA-TKIP, 2 WPA2-AES, 3 WPA2 mixed.
-Nearly every home network wants 2.
+Nearly every home network wants 2, which is also what a missing type
+means.  The type is that digit and nothing else: a word such as
+.B wpa2
+is refused, here and on the command line, rather than taken as 0.
 .PP
 The file holds the key in plain text.  It ships mode 600 and
 .B wifi

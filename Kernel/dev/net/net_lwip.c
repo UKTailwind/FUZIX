@@ -390,6 +390,8 @@ int netproto_bind(struct socket *s)
  */
 int netproto_begin_connect(struct socket *s)
 {
+	int r;
+
 	if (udata.u_net.addrbuf.sa.family != AF_INET) {
 		udata.u_error = EAFNOSUPPORT;
 		return 0;
@@ -403,10 +405,16 @@ int netproto_begin_connect(struct socket *s)
 		return 0;
 	}
 
-	if (netlw_tcp_connect(s->proto.slot,
+	r = netlw_tcp_connect(s->proto.slot,
 			      s->dst_addr.sa.sin.sin_addr.s_addr,
-			      s->dst_addr.sa.sin.sin_port)) {
-		udata.u_error = ENOBUFS;
+			      s->dst_addr.sa.sin.sin_port);
+	if (r) {
+		/* Kept in s_error as well as u_error.  A blocking connect()
+		   comes round again, net_syscall clears u_error first, and
+		   the closed socket then read as ECONNREFUSED - for no
+		   memory, and for no network, alike (#52). */
+		s->s_error = (r == NETLW_DOWN) ? ENETDOWN : ENOBUFS;
+		udata.u_error = s->s_error;
 		s->s_state = SS_CLOSED;
 		sock_wake[s->s_num] = 1;
 		return 0;
@@ -460,9 +468,30 @@ int netproto_accept_complete(struct socket *s)
 	return 0;
 }
 
+/*
+ *	The backend's lengths are 16 bits, and udata.u_count is not.  A
+ *	read or write may be partial, so 64K or more is asked for as
+ *	65,535 (#49).  Cut to 16 bits instead, read(fd, buf, 65536) asked
+ *	for nothing and returned 0 - end of stream to its caller - and a
+ *	write of 65,536 offered nothing and slept as if the window were
+ *	full.
+ */
+static uint16_t io_len(void)
+{
+	return udata.u_count > 0xFFFF ? 0xFFFF : (uint16_t)udata.u_count;
+}
+
 arg_t netproto_write(struct socket *s, struct ksockaddr *ka)
 {
 	int r;
+
+	/* shutdown(SHUT_WR) or SHUT_RDWR: no more writes, as after the
+	   peer's reset (net_write's EPIPE) */
+	if (s->s_iflags & SI_SHUTW) {
+		udata.u_error = EPIPE;
+		udata.u_net.sig = SIGPIPE;
+		return 0;
+	}
 
 	/*
 	 *	network.c's net_write() - the write() and send() path - hands
@@ -485,8 +514,7 @@ arg_t netproto_write(struct socket *s, struct ksockaddr *ka)
 		   the rest; write() is allowed to be partial.  Zero means
 		   the send window is full, and the sent callback wakes us
 		   when the peer acknowledges something. */
-		r = netlw_tcp_send(s->proto.slot, udata.u_base,
-				   udata.u_count);
+		r = netlw_tcp_send(s->proto.slot, udata.u_base, io_len());
 		if (r == 0) {
 			s->s_iflags |= SI_THROTTLE;
 			return 1;
@@ -519,9 +547,12 @@ arg_t netproto_write(struct socket *s, struct ksockaddr *ka)
 				   ka->sa.sin.sin_addr.s_addr,
 				   ka->sa.sin.sin_port);
 	if (r == NETLW_NOMEM) {
-		/* Out of pbufs: the pump will free some.  Sleeping here is
-		   what the core's return-1 contract is for. */
-		return 1;
+		/* Out of pbufs.  Not a sleep: only a datagram arriving on
+		   this socket wakes it (netlw_wake), so a socket that only
+		   sends slept for good (#52).  ENOBUFS, and the program
+		   tries again. */
+		udata.u_error = ENOBUFS;
+		return 0;
 	}
 	if (r < 0) {
 		udata.u_error = (r == NETLW_DOWN) ? ENETDOWN : EIO;
@@ -540,10 +571,12 @@ int netproto_read(struct socket *s)
 
 	if (udata.u_count == 0)
 		return 0;
+	/* shutdown(SHUT_RD) or SHUT_RDWR: end of stream from now on */
+	if (s->s_iflags & SI_SHUTR)
+		return 0;
 
 	if (!is_datagram(s)) {
-		r = netlw_tcp_recv(s->proto.slot, udata.u_base,
-				   udata.u_count);
+		r = netlw_tcp_recv(s->proto.slot, udata.u_base, io_len());
 		if (r == NETLW_EOF)
 			return 0;	/* read() returns 0: end of stream */
 		if (r == NETLW_EMPTY) {
@@ -566,11 +599,12 @@ int netproto_read(struct socket *s)
 	}
 
 	port = 0;
+	/* io_len, not u_count: a count of 65,536 asked for 0 bytes, and
+	   the datagram it was given was freed unread (#49) */
 	if (s->s_class == SOCK_RAW)
-		r = netlw_raw_recv(s->proto.slot, udata.u_base,
-				   udata.u_count, &ip);
+		r = netlw_raw_recv(s->proto.slot, udata.u_base, io_len(), &ip);
 	else
-		r = netlw_udp_recv(s->proto.slot, udata.u_base, udata.u_count,
+		r = netlw_udp_recv(s->proto.slot, udata.u_base, io_len(),
 				   &ip, &port);
 	if (r == NETLW_EMPTY) {
 		if (s->s_iflags & SI_EOF)
@@ -636,7 +670,20 @@ arg_t netproto_ioctl(struct socket *s, int req, char *data)
 		}
 		if (uget(data, name, sizeof(name)))
 			return -1;
-		name[sizeof(name) - 1] = 0;
+		/* No NUL in 64 bytes: refuse it, rather than send the first
+		   63 as the SNI name and fail the handshake with no hint
+		   why (#52).  A name of 64 or more is rare - each label is
+		   63 at most - but legal. */
+		{
+			uint_fast8_t i = 0;
+
+			while (i < sizeof(name) && name[i])
+				i++;
+			if (i == sizeof(name)) {
+				udata.u_error = ENAMETOOLONG;
+				return -1;
+			}
+		}
 		if (netlw_tls_host(s->proto.slot, name)) {
 			udata.u_error = EINVAL;
 			return -1;
@@ -660,10 +707,37 @@ int netproto_accept(struct socket *s)
 	return 0;
 }
 
+/*
+ *	shutdown(): how is SHUT_RD 0, SHUT_WR 1 or SHUT_RDWR 2 (network.c
+ *	refuses anything else).  It used to set both flags, which nothing
+ *	here read, and send no FIN, so it did nothing at all (#52).  Now
+ *	the read side ends reads (netproto_read), and the write side ends
+ *	writes and sends our FIN while the peer's data still comes in.
+ */
 arg_t netproto_shutdown(struct socket *s, uint8_t how)
 {
-	used(how);
-	s->s_iflags |= SI_SHUTR | SI_SHUTW;
+	int r;
+
+	if (!is_datagram(s) && s->s_state != SS_CONNECTED &&
+	    s->s_state != SS_CLOSEWAIT) {
+		udata.u_error = ENOTCONN;
+		return 0;
+	}
+	if (how != 0 && !(s->s_iflags & SI_SHUTW)) {
+		if (!is_datagram(s)) {
+			r = netlw_tcp_shutdown(s->proto.slot);
+			if (r == NETLW_NOMEM) {
+				udata.u_error = ENOBUFS;
+				return 0;
+			}
+			/* a connection already gone has nothing to send */
+		}
+		s->s_iflags |= SI_SHUTW;
+	}
+	if (how != 1)
+		s->s_iflags |= SI_SHUTR;
+	/* a reader or writer asleep on this socket finds out now */
+	netlw_wake(s->proto.slot);
 	return 0;
 }
 
