@@ -511,8 +511,12 @@ ships to someone who mixes versions.
 ### What is not done
 
 `dig` and `gethostbyname` are separate programs with separate copies
-of the DNS wire structs, and only one of them has been fixed - dig
-still mis-parses some answers (codeberg.org came back as 84.140.0.0).
+of the DNS wire structs, and only one of them had been fixed - dig
+mis-parsed answers (codeberg.org came back as 84.140.0.0): on ARM its
+`struct RRtail` is 12 bytes, not the 10 on the wire. FIXED 2026-12-02
+by taking upstream's fixes for both files (a9c3ebbc4, 704995fda), which
+read the record a byte at a time, plus our own fix for dig's name
+compression pointer, which used only the low byte of a 14-bit offset.
 
 The libc resolver is flaky when another program is using the radio:
 `ntpdate pool.ntp.org` failed once in three with a `ping` running and

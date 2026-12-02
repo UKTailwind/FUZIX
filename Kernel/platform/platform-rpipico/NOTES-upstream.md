@@ -150,6 +150,22 @@ it as an issue with its repro:
   stub and the 6809's kernel both make it -1.  Repro: `write()` on a
   socket after `shutdown(SHUT_WR)` returns 0 with `errno` EPIPE.
 
+`Applications/netd`, 2026-12-02.  Our dig and gethostbyname fixes were
+already upstream, so pc3 now has upstream's files (a9c3ebbc4 and
+704995fda, codeberg/master as of 2026-12-01).  That replaces the
+gethostbyname.c half of our 8f4c33dfd; its ntpdate.c half stays.  Two
+things are left in upstream's dig.c, the first fixed on pc3:
+
+* `print_name` follows a compression pointer with `buf + *(ptr + 1)`,
+  the low byte of a 14-bit offset, so a name past byte 255 of the reply
+  is read from somewhere else.  Repro: a pointer `C1 2C` (offset 300)
+  prints whatever is at offset 44.
+* `print_entry` builds `type` and `rdlen` as `(ptr[0] << 8) | ptr[1]`
+  from a plain `char *`.  Where `char` is signed (gcc on 68000, among
+  others) a low byte of 0x80 or more sign-extends and the result is
+  wrong: a record of 128 to 255 bytes, for example.  Not ours to fix
+  (ARM's `char` is unsigned); cast through `unsigned char`.
+
 ## Checked and ruled out - do not re-investigate
 
 * **`timer_expired()`** - already fixed upstream in `2696c528a`, using

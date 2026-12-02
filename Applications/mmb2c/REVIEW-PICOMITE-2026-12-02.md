@@ -88,5 +88,5 @@ an error path (r) · ee2a448 WEB PING and Ctrl-C: ours runs ping(8) (r).
 | 11-26 rows 2, 6, 14 | Never run on the board: PLAY MODSAMPLE heard, MM.INFO(BBC BUFFER) on the new kernel, #INCLUDE through the board's mmbc | check |
 | 10-21 ADD | Bluetooth | L, low priority |
 | 12-02 | NOTES-upstream.md: five shared-code findings to file upstream as issues | file |
-| 12-02 | The board's `dig` prints wrong A records (two bytes off) | S |
+| 12-02 | The board's `dig` prints wrong A records (two bytes off). **Done 12-02:** upstream's dig.c and gethostbyname.c, plus a fix for name compression past byte 255; on the board dig, ping and htget agree with an independent decoder. The card's dig is the old binary until the next image | S |
 | 12-02 | Seven threads tests not explained yet (Threads, above): run on pc3host | check |
