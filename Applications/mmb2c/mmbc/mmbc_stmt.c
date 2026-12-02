@@ -8048,6 +8048,13 @@ static int cmm2_stmt(const char *up)
         fw_stmt(1, "", 0, 0);
         return 1;
     }
+    if (strcmp(up, "BLIT") == 0 && is_kw("RESIZE", 1)) {
+        /* BLIT RESIZE from, to, sx, sy, sw, sh, dx, dy, dw, dh [, t]: the
+           firmware's (Rgb121BlitResize), its buffers named by their
+           letters, which stand for themselves (2 is a number already) */
+        fw_stmt(2, " N F L T ", 0, 0);
+        return 1;
+    }
     if (strcmp(up, "BLIT") == 0
         && !(is_kw("MEMORY", 1) || is_kw("COMPRESSED", 1)
              || is_kw("FRAMEBUFFER", 1) || is_kw("FLASH", 1)
@@ -8063,7 +8070,13 @@ static int cmm2_stmt(const char *up)
         return 1;
     }
     if (strcmp(up, "FRAMEBUFFER") == 0) {
-        if (is_kw("CREATE", 1) && !stmt_ends(2))
+        struct tok *t2 = peek(2);
+
+        /* CREATE x, y is the CMM2's own; CREATE 2 is the PicoMite's,
+           which the runtime keeps count of with the other buffers */
+        if (is_kw("CREATE", 1) && !stmt_ends(2)
+            && !(t2->kind == T_NUM && strcmp(t2->text, "2") == 0
+                 && stmt_ends(3)))
             cv.fw_fb = 1;
         else if (!((is_kw("WRITE", 1) && stmt_ends(2))
                    || (cv.fw_fb && is_kw("CLOSE", 1))))

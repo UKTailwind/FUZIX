@@ -12826,6 +12826,12 @@ class Conv(object):
         if up == 'MODE' and self.top_comma():
             self.fw_stmt(1)
             return True
+        if up == 'BLIT' and self.is_kw('RESIZE', 1):
+            # BLIT RESIZE from, to, sx, sy, sw, sh, dx, dy, dw, dh [, t]: the
+            # firmware's (Rgb121BlitResize), its buffers named by their
+            # letters, which stand for themselves (2 is a number already)
+            self.fw_stmt(2, ('N', 'F', 'L', 'T'))
+            return True
         if up == 'BLIT' and not [k for k in ('MEMORY', 'COMPRESSED',
                                              'FRAMEBUFFER', 'FLASH', 'LOAD',
                                              'LOADBMP')
@@ -12838,7 +12844,12 @@ class Conv(object):
             self.fw_stmt(2)
             return True
         if up == 'FRAMEBUFFER':
-            if self.is_kw('CREATE', 1) and not self.stmt_ends(2):
+            # CREATE x, y is the CMM2's own; CREATE 2 is the PicoMite's,
+            # which the runtime keeps count of with the other buffers
+            t2 = self.peek(2)
+            if self.is_kw('CREATE', 1) and not self.stmt_ends(2) \
+                    and not (t2[0] == T_NUM and t2[1] == '2'
+                             and self.stmt_ends(3)):
                 self.fw_fb = True
             elif not ((self.is_kw('WRITE', 1) and self.stmt_ends(2))
                       or (self.fw_fb and self.is_kw('CLOSE', 1))):
