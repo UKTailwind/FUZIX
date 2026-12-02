@@ -208,6 +208,7 @@ add_executable(fuzix
 	devpsram.c
 	display.c
 	display_hstx.c
+	display_warp.c
 	fonts.c
 	libm_table.c
 	ds3231.c

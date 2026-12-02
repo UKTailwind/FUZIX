@@ -313,6 +313,15 @@
 *display_hstx.c.o(.text.disp_hw_mode_handover)
 *display_hstx.c.o(.text.disp_hw_mode_finish)
 
+/* FRAMEBUFFER WARPH, WARPV, AFFINE, SPAN and BLIT RESIZE (display_warp.c,
+ * GFXIOC_WARP and GFXIOC_RESIZE), all of it: 5.4K, and RAM had 920 bytes
+ * to give.  Syscall context on core0, never core1 or an interrupt.  It
+ * is MERGE's case, though - F and L are in PSRAM, so the loops'
+ * fetches share the QMI and the XIP cache with their data - and what
+ * that costs was measured on the board (PC3-GFX-DESIGN.md, 2026-12-02)
+ * before it was left here. */
+*display_warp.c.o(.text*)
+
 /* Process exit is once per process, syscall context, and 312 bytes -
  * moved to pay for the pipe stream positions in cinode (4 bytes per
  * itab slot), which are data and cost RAM wherever they live. */

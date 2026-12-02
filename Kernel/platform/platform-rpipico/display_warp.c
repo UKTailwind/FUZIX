@@ -37,6 +37,7 @@
  */
 #ifndef WARP_CORE_TEST
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "display.h"
 #include "display_priv.h"
@@ -635,8 +636,10 @@ static void wp_resize_run(const struct wp_resize *a)
 #ifndef WARP_CORE_TEST
 /* ---- GFXIOC_RESIZE --------------------------------------------------------
  * 0 when done (or nothing to do), -1 refused with nothing drawn.  An
- * overlap within one buffer needs scratch, which a PC has to spare and
- * the board's kernel would not. */
+ * overlap within one buffer needs scratch for a copy of the source,
+ * (sw + 1) / 2 * sh bytes: a PC has it to spare, and the board's kernel
+ * takes it from its heap, which is PSRAM (arena.c), for the one call -
+ * 38K at most in MODE 2, far more than its SRAM has free. */
 int display_gfx_resize(struct p_tab *who, const struct gfx_resize *g)
 {
 #ifdef PC_HOST
@@ -668,10 +671,16 @@ int display_gfx_resize(struct p_tab *who, const struct gfx_resize *g)
     a.scratch = scratch;
 #else
     a.scratch = NULL;
-    if (a.src == a.dst)
-        return -1;
+    if (a.src == a.dst) {
+        a.scratch = malloc((size_t)((a.sw + 1) >> 1) * (size_t)a.sh);
+        if (a.scratch == NULL)
+            return -1;
+    }
 #endif
     wp_resize_run(&a);
+#ifndef PC_HOST
+    free(a.scratch);
+#endif
     return 0;
 }
 

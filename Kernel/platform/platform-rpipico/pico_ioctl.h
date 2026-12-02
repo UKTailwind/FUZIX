@@ -266,8 +266,9 @@ struct gfx_info {
  * the live palette (display_gfx_getpixel), which SAVE IMAGE writes.
  * With GFX_GETPIXEL_FIXED in data, the colour MMBasic's PIXEL() reads
  * instead: in MODE 7 and 8 a fixed colour for each index, whatever MAP
- * has done (display_gfx_pixel_read).  pc3d honours the flag; the
- * board's kernel takes only x and y, and reads as without it. */
+ * has done (display_gfx_pixel_read).  pc3d and the board's kernel both
+ * honour it (the board's from 2026-12-02; an older one takes only x and
+ * y, and reads as without it). */
 #define GFXIOC_GETPIXEL 0x0011
 #define GFX_GETPIXEL_FIXED 0x01000000
 

@@ -82,7 +82,7 @@ an error path (r) · ee2a448 WEB PING and Ctrl-C: ours runs ping(8) (r).
 | 11-26 row 15 | WEB SCAN (board: NETIOC_SCAN; pc3host: the OS's scan, or an empty list) | M |
 | 11-26 row 16 | USB: port hub.patch; compare the two RX_TIMEOUT treatments on hardware | M |
 | 11-26 row 17 | FUZIX #46-#52: **fixed and board-tested 12-02** (130012398, af1b0fa16, 866df9f7f, 4a5896a4a); the issues are still open. #52 items 1 and 2 were not provoked | close |
-| 11-26 row 18 | The board's kernel: dispatch GFXIOC_WARP and GFXIOC_RESIZE, and GETPIXEL's FIXED flag (WARPH and the rest say "not available" there) | S-M |
+| 11-26 row 18 | The board's kernel: dispatch GFXIOC_WARP and GFXIOC_RESIZE, and GETPIXEL's FIXED flag (WARPH and the rest say "not available" there). **Done 12-02:** display_warp.c in the kernel (from flash), RESIZE's overlap scratch from the PSRAM heap, the FIXED flag passed on. Board (B): ten pictures, one per command and form, the same bytes as pc3host's; PIXEL() after MAP reads the fixed colour; timings in PC3-GFX-DESIGN.md | S-M |
 | 11-26 decision | Serial ports on the board | M |
 | PLAN-threads | Threads on the board (Stage 4: the Thumb switch, statement-counted slices, sizes) | M-L |
 | 11-26 rows 2, 6, 14 | Never run on the board: PLAY MODSAMPLE heard, MM.INFO(BBC BUFFER) on the new kernel, #INCLUDE through the board's mmbc | check |

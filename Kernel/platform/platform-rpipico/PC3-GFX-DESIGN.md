@@ -249,6 +249,48 @@ imported primitives need a mechanical `x & 1` inversion.  That is a
 contained edit in a handful of places, and much cheaper than
 desynchronising the two ports.
 
+## The raster commands on the board: display_warp.c runs from flash
+
+FRAMEBUFFER WARPH, WARPV, AFFINE, SPAN and BLIT RESIZE (GFXIOC_WARP and
+GFXIOC_RESIZE, 2026-12-02) are display_warp.c, the file pc3d already
+ran. Its 5.4K of code is in flash (linker_overrides), because RAM had
+920 bytes left. That is FRAMEBUFFER MERGE's case, which stays in RAM
+for a reason: F and L are in PSRAM, which shares the QMI and the XIP
+cache with flash, so a loop fetched from flash contends with its own
+data. So it was measured before it was accepted. Board, MODE 2, a whole
+screen from F to N, ten times each from a compiled BASIC loop (bcrun,
+the runtime's own checks included):
+
+| | ms each | PicoMite RP2350, MODE 2 |
+|---|---|---|
+| FRAMEBUFFER COPY F, N | 0.9 | |
+| WARPH, step 1 | 2.5 | |
+| WARPV, step 1 | 5.0 | |
+| AFFINE, one band | 6.4 | 4.4 to 4.9 |
+| SPAN | 1.1 | 0.2 to 0.5 (estimated) |
+| BLIT RESIZE F to N, 320x240 | 8.9 | 11.0 |
+| BLIT RESIZE within N, 160x120 to 320x240 | 8.5 | |
+
+Every one fits a frame with room to spare, and the PicoMite's figures
+(its docs/FRAMEBUFFER_AFFINE_SPAN_Design.md) are native code with no
+system call. Flash it stays. How much of AFFINE's extra 1.5 ms is the
+flash and how much the call was not measured; if a program ever needs
+it, the inner loops to move to RAM are aff_row (408 bytes) and wp_v
+(516).
+
+BLIT RESIZE within one buffer copies the source first. The scratch,
+(sw + 1) / 2 * sh bytes and 38K at most, comes from the kernel's heap,
+which is PSRAM (arena.c), and is freed before the call returns. A heap
+too full to give it refuses the call, and the program is told "BLIT
+RESIZE failed". The PicoMite needs no such copy, and pc3d keeps a
+static one.
+
+The arrays are read from the program's memory where they lie, as
+GFXIOC_PIXELS's are. misc.c checks each one the command uses with
+valaddr_r for its n elements, and requires word alignment, since the
+64-bit ones are read with LDRD, which faults on an unaligned address
+even on the M33.
+
 ## BBC BASIC side (Applications/bbcbasic)
 
 The console edition has no graphics layer at all (vtint/widths etc

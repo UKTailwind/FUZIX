@@ -1194,14 +1194,13 @@ into an entry number. That rule is bit extraction — one bit of red, two
 of green, one of blue — and it does **not** depend on the palette, so
 remapping never moves where new drawing lands.
 
-On a PC, `PIXEL(x, y)` takes no notice of remapping either: in `MODE 2`
-and `MODE 3` it gives a fixed colour for the entry the pixel holds,
+`PIXEL(x, y)` takes no notice of remapping either: in `MODE 2` and
+`MODE 3` it gives a fixed colour for the entry the pixel holds,
 MMBasic's own — `&H004000` and `&H008000` for the two mid greens — so
 what a program drew reads back the same whatever the palette shows,
-even faded to black. The board's kernel does not do this yet: there
-`PIXEL()` gives the colour the screen shows, through the palette as
-`MAP` left it. `SAVE IMAGE` and `SAVE PNG` write the colours the screen
-shows on both.
+even faded to black. (On the board, a kernel from before 2 December
+2026 gives the colour the screen shows instead.) `SAVE IMAGE` and
+`SAVE PNG` write the colours the screen shows.
 
 `MAP` needs a 16-colour mode; in `MODE 1` it is an error.
 
@@ -1513,7 +1512,7 @@ LOOP WHILE INKEY$ = ""
 | `FRAMEBUFFER MERGE [colour] [, B]` | framebuffer 2 over `F` onto the screen; with no 2, the layer over `F` |
 | `FRAMEBUFFER CLOSE [F` \| `L` \| `2` \| `T]` | give one back; `CLOSE` alone gives them all back |
 | `FRAMEBUFFER WAIT` | wait for the top of the frame |
-| `FRAMEBUFFER WARPH`, `WARPV`, `AFFINE`, `SPAN` | every row or column of one buffer moved, turned or cut on the way to another (on a PC: [below](#raster)) |
+| `FRAMEBUFFER WARPH`, `WARPV`, `AFFINE`, `SPAN` | every row or column of one buffer moved, turned or cut on the way to another ([below](#raster)) |
 
 Everything that draws follows `WRITE`, `CLS` included — so `CLS` while
 writing to `F` clears the buffer and leaves the picture on the screen
@@ -1701,9 +1700,9 @@ sections on raster effects describe them, and the PicoMite's
 `MATH ADD` and `MATH CLAMP` from a float array into an integer one,
 which is how such a program makes its tables. They work in `MODE 2` and
 `MODE 3`; `MODE 1` is refused ("Not available in mode 1"). The pixels
-are moved by the display server on a PC; the board's kernel does not
-have them yet, and a program there is told "FRAMEBUFFER WARPH is not
-available on this machine".
+are moved by the kernel on the board and by the display server on a PC,
+with the same code, so the two draw the same picture. On the board a
+whole `MODE 2` screen takes 1 to 9 ms, depending on the command.
 
     BLIT RESIZE from, to, sx, sy, sw, sh, dx, dy, dw, dh [, transparent]
 
@@ -1711,9 +1710,10 @@ scales the `sw`×`sh` rectangle at `sx, sy` of one buffer onto the
 `dw`×`dh` rectangle at `dx, dy` of another, leaving out pixels of the
 `transparent` colour (0 to 15, -1 for none, the default). A source not
 inside the screen is "Number out of bounds"; a width or height below 1
-draws nothing. On the board it is "BLIT RESIZE is not available on this
-machine". `BLIT FRAMEBUFFER` and `BLIT FLASH` with a width or height
-below 1 draw nothing too, as on a PicoMite.
+draws nothing. `from` and `to` may be the same buffer, overlapping or
+not; the board then copies the source first, into memory it borrows
+for the call. `BLIT FRAMEBUFFER` and `BLIT FLASH` with a width or
+height below 1 draw nothing too, as on a PicoMite.
 
 ## Tiles and their sprites: `TILEMAP`
 
