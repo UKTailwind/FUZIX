@@ -210,8 +210,17 @@ MMG_FN void mmg_webs_read(MMINTEGER n, MMINTEGER *a, int cells)
 	mm_webs_trig[i] = 0;
 }
 
-/*	The write engine TRANSMIT and SEND share: whole buffer, chunked,
- *	bounded by the reference's LWIP-send-timeout spirit (5 s). */
+/*	The write engine TRANSMIT and SEND share: whole buffer, chunked.
+ *
+ *	It gives up after 5 s WITHOUT PROGRESS - the reference's LWIP send
+ *	timeout, which PicoMite #157 made five seconds without a new
+ *	acknowledgement.  It used to be 5 s from the start, which cut off a
+ *	slow but live transfer (#51).  An error other than "window full"
+ *	ends it at once: a peer that has gone (EPIPE - bcrun ignores
+ *	SIGPIPE - or a reset) does not come back, and waiting the 5 s out
+ *	only delayed the error.  The wait is mmw_poll_pause, not a bare
+ *	mm_pause(2.0), which spins on the board and starves the pump that
+ *	delivers the acknowledgements. */
 MMG_FN int mmg_webs_put(int i, const char *p, long len)
 {
 	unsigned long t0 = MMN_US();
@@ -224,11 +233,14 @@ MMG_FN int mmg_webs_put(int i, const char *p, long len)
 		if (n > 0) {
 			sent += n;
 			mm_webs_seen[i] = MMN_US();
+			t0 = mm_webs_seen[i];
 			continue;
 		}
+		if (n < 0 && mmn_errno() != MMN_EAGAIN)
+			return -1;
 		if ((long)MMN_SINCE(t0) > 5000000L)
 			return -1;
-		mm_pause(2.0);
+		mmw_poll_pause(t0);
 	}
 	return 0;
 }

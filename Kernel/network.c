@@ -110,7 +110,9 @@ int net_syscall(void)
 		udata.u_retval = udata.u_done;
 		return r;
 	case 8:		/* shutdown */
-		if (udata.u_argn1 > 2)
+		/* how is args[2]: __netcall passes the one pointer to
+		   args[], so udata.u_argn1 is a register nobody set */
+		if (udata.u_net.args[2] < 0 || udata.u_net.args[2] > 2)
 			break;
 		return netproto_shutdown(s, udata.u_net.args[2]);
 	case 9:		/* getpeername */

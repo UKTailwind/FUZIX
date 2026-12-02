@@ -29,8 +29,16 @@
 
 /* ---- the little the headers need from the runtime ------------------- */
 
+/* An error ends the run, unless an exchange is waiting for one: then it
+   is counted and the runtime carries on, as after an ON ERROR SKIP. */
+static int expect_error, errors;
+
 void mm_error(const char *msg)
 {
+    if (expect_error) {
+        errors++;
+        return;
+    }
     fprintf(stderr, "websharness: mm_error: %s\n", msg);
     exit(1);
 }
@@ -126,16 +134,27 @@ static int pump_until_trig(int deadline_ms)
 
 /* ---- the client (forked) -------------------------------------------- */
 
-static int cconnect(int port)
+/* rcvbuf: a receive buffer this small, or 0 for the default */
+static int cconnect_buf(int port, int rcvbuf)
 {
     unsigned char sa[16], loop[4] = { 127, 0, 0, 1 };
     int fd = socket(AF_INET, SOCK_STREAM, 0);
 
+    if (fd >= 0 && rcvbuf)
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     mmn_sin(sa, loop, port);
     if (fd < 0 || connect(fd, (struct sockaddr *)sa, 16) < 0)
         _exit(3);
     return fd;
 }
+
+static int cconnect(int port)
+{
+    return cconnect_buf(port, 0);
+}
+
+/* exchanges 5 and 6: a SEND bigger than every buffer between the two */
+#define SLOWN	(512L * 1024)
 
 static long creadall(int fd, char *buf, long max)
 {
@@ -203,7 +222,52 @@ static void client(int port)
     if (!strstr(buf, "\r\n\r\nT=42 N={X}} L=200\r\n\r\n"))
         _exit(15);
     close(fd);
+
+    /* exchange 5: a slow reader (#51).  A 4K receive buffer, read 4K
+       every 50 ms: the 512K SEND keeps the server's window full for
+       about 7 s, acknowledged all the way.  Every byte is checked. */
+    {
+        static char big[4096];
+        long tot = 0, k;
+
+        fd = cconnect_buf(port, 4096);
+        if (write(fd, "SLOW", 4) != 4)
+            _exit(16);
+        for (;;) {
+            n = read(fd, big, sizeof(big));
+            if (n <= 0)
+                break;
+            for (k = 0; k < n; k++)
+                if (big[k] != (char)((tot + k) * 7))
+                    _exit(17);
+            tot += n;
+            usleep(50000);
+        }
+        if (tot != SLOWN)
+            _exit(18);
+        close(fd);
+    }
+
+    /* exchange 6: the client asks and goes, with a reset (SO_LINGER
+       0): the server's send must fail at once, not after 5 s (#51) */
+    {
+        struct linger lg = { 1, 0 };
+
+        fd = cconnect(port);
+        if (write(fd, "GONE", 4) != 4)
+            _exit(19);
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+        close(fd);
+    }
     _exit(0);
+}
+
+static double since(const struct timeval *a)
+{
+    struct timeval b;
+
+    gettimeofday(&b, NULL);
+    return (b.tv_sec - a->tv_sec) + (b.tv_usec - a->tv_usec) / 1e6;
 }
 
 /* ---- the server side, driven exactly as generated code drives it ---- */
@@ -303,6 +367,58 @@ int main(void)
         check("page-long-expression", lhits == 1);
         mm_webpg_send(&pg);
         unlink("websharness.htm");
+    }
+
+    /* exchanges 5 and 6, the send's timeout (#51): 5 s WITHOUT
+       PROGRESS, as PicoMite #157 made it.  It was 5 s from the start,
+       so the slow reader's 7 s transfer was cut off, and a peer that
+       had gone was waited out for the whole 5 s.  Both use one 512K
+       payload, bytes (i * 7) & 255. */
+    {
+        static MMINTEGER slowpay[SLOWN / 8 + 1];
+        char *d = (char *)&slowpay[1];
+        struct timeval t;
+        int sb = 4096;
+        long k;
+        double s;
+
+        for (k = 0; k < SLOWN; k++)
+            d[k] = (char)(k * 7);
+        slowpay[0] = SLOWN;
+
+        slot = pump_until_trig(3000);
+        check("slow-connection", slot >= 0);
+        if (slot >= 0) {
+            /* a small send buffer too, so the window is the limit */
+            setsockopt(mm_webs_fd[slot], SOL_SOCKET, SO_SNDBUF, &sb,
+                       sizeof sb);
+            gettimeofday(&t, NULL);
+            expect_error = 1;
+            errors = 0;
+            mmg_webs_send(slot + 1, slowpay);
+            expect_error = 0;
+            s = since(&t);
+            printf("   slow send: %.1f s\n", s);
+            check("slow-send-not-cut-off", errors == 0);
+            check("slow-send-outlasted-5s", s > 5.0);
+            mmg_webs_close(slot + 1);
+        }
+
+        slot = pump_until_trig(3000);
+        check("gone-connection", slot >= 0);
+        if (slot >= 0) {
+            usleep(200000);         /* the client's reset arrives */
+            gettimeofday(&t, NULL);
+            expect_error = 1;
+            errors = 0;
+            mmg_webs_send(slot + 1, slowpay);
+            expect_error = 0;
+            s = since(&t);
+            printf("   send to a gone peer: error after %.2f s\n", s);
+            check("gone-send-errors", errors == 1);
+            check("gone-send-fails-at-once", s < 2.0);
+            mmg_webs_close(slot + 1);
+        }
     }
 
     if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) ||
