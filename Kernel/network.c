@@ -95,8 +95,14 @@ int net_syscall(void)
 			return 0;
 		if (s->s_state < SS_BOUND)
 			break;
-		if (!is_datagram(s) || udata.u_net.args[5] == 0)
-			return netproto_write(s, &s->dst_addr);
+		/* The count is the answer here too: without it a send() on
+		   a connected socket - libc's send() is this with no address
+		   - wrote its bytes and returned 0 */
+		if (!is_datagram(s) || udata.u_net.args[5] == 0) {
+			r = netproto_write(s, &s->dst_addr);
+			udata.u_retval = udata.u_done;
+			return r;
+		}
 		r = netproto_write(s, &udata.u_net.addrbuf);
 		udata.u_retval = udata.u_done;
 		return r;
