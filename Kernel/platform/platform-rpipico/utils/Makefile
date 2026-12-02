@@ -92,6 +92,11 @@ upng.o: CCOPTS += -DUPNG_NO_FILE
 loadjpg: loadjpg.o picojpeg.o
 	$(LINKER) $(CRT0) $^ -o $@ $(LINKER_OPT) $(LINKER_TAIL)
 
+# Progressive JPEGs: picojpeg has them under rp2350, as the RP2350
+# firmware builds it, and pjpeg_image_info_t gains a field there, so
+# both halves must see it.
+loadjpg.o picojpeg.o: CCOPTS += -Drp2350
+
 $(UTILSBIN): %: %.o
 	$(LINKER) $(CRT0) $^ -o $@ $(LINKER_OPT) $(LINKER_TAIL)
 

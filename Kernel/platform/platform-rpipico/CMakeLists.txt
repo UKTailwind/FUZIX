@@ -144,6 +144,15 @@ add_compile_definitions(
 		# IRQ it has always used.
 		PICO_TIME_DEFAULT_ALARM_POOL_MAX_TIMERS=2
 		PICO_TIME_DEFAULT_ALARM_POOL_HARDWARE_ALARM_NUM=0
+		# malloc returns NULL when it cannot, as C says.  The SDK's
+		# wrapper panics instead by default, and the kernel's heap is
+		# the PSRAM arena (arena.c), which userland asks for by size:
+		# a PSRAMIOC_ALLOC bigger than the free PSRAM - LOAD JPG's
+		# store for a 4000 x 3000 progressive file, 36M - stopped the
+		# machine where arena_alloc_z was written to say ENOMEM.
+		# Every kernel malloc checks its result (arena.c, sound.c,
+		# pioout.c); mbedTLS allocates from lwIP's heap, not this.
+		PICO_MALLOC_PANIC=0
     TOTALMEM=${TOTALMEM}
 		)
 

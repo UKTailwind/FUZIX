@@ -1981,6 +1981,14 @@ Binning costs nothing extra: every MCU still has to be decoded, because
 a JPEG stream cannot be seeked into — only the drawing is reduced. A
 320×240 photograph draws in about 0.45 s either way.
 
+Progressive JPEG files load too, as on the RP2350 PicoMite (V8.00.00b5).
+Their scans each carry part of every block, so the whole picture's
+coefficients are read into a store before anything is drawn: 3 bytes a
+pixel for the usual 4:2:0 file (4 for 4:2:2, 6 for 4:4:4, 2 for
+greyscale), taken from PSRAM. A 1920×1080 photograph fits; a 4000×3000
+one does not, and is refused with "not enough memory for this
+progressive JPEG". Baseline files need no store.
+
 `mode` is the dither argument. It is *parsed and ignored*, for the
 reason given under `LOAD IMAGE`: error diffusion wants rows of signed
 error per channel, and this program runs while your BASIC program is
@@ -4456,7 +4464,9 @@ screen show through instead. `cutoff` is the alpha above which a pixel
 counts as opaque.
 
 `loadjpg` decodes a block at a time, so its memory does not grow with
-the picture. `loadpng` does not work that way — it inflates the whole
+the picture — except for a progressive file, whose coefficients it
+stores in the PSRAM arena first (see `LOAD JPG`). `loadpng` does not
+work that way — it inflates the whole
 image first, because PNG filters refer to the row above — so it takes
 the big buffers from the PSRAM arena and costs the process pool nothing.
 
