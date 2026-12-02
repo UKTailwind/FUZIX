@@ -3721,6 +3721,20 @@ static void do_web(void)
         emit("mm_run_exec();");
         return;
     }
+    if (accept_kw("SCAN")) {
+        /* WEB SCAN [a%()] - the networks in reach, printed or into a
+         * LONGSTRING: "wifi scan" underneath (mmg_web_scan). */
+        struct flat ls;
+
+        cv.uses_net = 1;
+        if (stmt_end()) {
+            emit("mmg_web_scan(NULL, 0);");
+            return;
+        }
+        ls = lsref();
+        emit(sfmt("mmg_web_scan(%s, %s);", ls.ptr, ls.cnt));
+        return;
+    }
     cv_err("this WEB command is not implemented yet - the family "
            "arrives in stages (PLAN-web.md)");
 }

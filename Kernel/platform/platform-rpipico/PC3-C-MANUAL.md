@@ -903,8 +903,32 @@ poll `NETIOC_STATUS` rather than expecting `NETIOC_UP` to mean
 returns `ENODEV` without powering anything, because those pins are that
 board's SD chip select and LED.
 
+The networks in reach (root, as `NETIOC_UP` is; no connection needed):
+
+```c
+struct net_scan_ent ent[8];
+struct net_scanrd rq;
+unsigned seen = 0;
+
+ioctl(sys, NETIOC_SCAN, 0);              /* starts it, or joins one running */
+do {
+    memset(&rq, 0, sizeof(rq));
+    rq.ent = ent; rq.from = seen; rq.max = 8;
+    ioctl(sys, NETIOC_SCANRD, &rq);      /* rq.got entries from 'from' */
+    seen += rq.got;                      /* ... use ent[0..rq.got-1] */
+    if (rq.got == 0 && rq.active)
+        usleep(100000);
+} while (rq.active || rq.got);
+```
+
+Each SSID appears once, with its first report: name, `rssi` in dBm,
+`channel`, `bssid`, and `auth` as the driver gives it. The scan takes a
+second or two; `rq.active` goes to 0 only after the last result is in
+the table, so a read that finds it 0 and gets nothing has everything.
+`utils/wifi.c`'s `scan()` is the same loop.
+
 Ordinary programs do not need any of this — `wifi -f` has done it
-before your program runs.
+before your program runs, and `wifi scan` prints the scan.
 
 ## TLS
 

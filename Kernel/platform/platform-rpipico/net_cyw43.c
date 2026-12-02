@@ -43,6 +43,7 @@
 #ifdef CONFIG_PC3_NET
 
 #include <string.h>
+#include <stdlib.h>
 #include "pico/cyw43_arch.h"
 #include "pico/cyw43_driver.h"
 #include <hardware/clocks.h>
@@ -234,6 +235,40 @@ static void net_set_pio_clkdiv(void)
 }
 
 /*
+ *	The one-off bring-up: the firmware upload, which blocks for a few
+ *	hundred milliseconds (see the header), station mode, and no
+ *	powersave.  The first NETIOC_UP or NETIOC_SCAN does it.  Returns 0
+ *	or PC3_NET_EIO.
+ */
+static int net_init(void)
+{
+    int err;
+
+    if (net_ready)
+        return 0;
+    net_set_pio_clkdiv();
+    net_busy = 1;
+    err = cyw43_arch_init();
+    if (!err) {
+        cyw43_arch_enable_sta_mode();
+        /* NO powersave, as the WebMite sets it (WiFi.c:258): the
+           default lets the radio doze between beacons, and the AP
+           drops unicast sent to a dozing client - measured here as
+           2 of 5 UDP datagrams lost board-to-board and 3-300 ms
+           ping jitter, both gone with the doze off.  TCP had been
+           hiding it behind retransmits. */
+        cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
+    }
+    net_busy = 0;
+    if (err) {
+        kprintf("cyw43: init failed %d\n", err);
+        return PC3_NET_EIO;
+    }
+    net_ready = 1;
+    return 0;
+}
+
+/*
  *	from struct net_join, mapped here so that misc.c - which is on
  *	the kernel side of the header line - never has to see an SDK
  *	constant.
@@ -259,27 +294,9 @@ int pc3_net_up(const char *ssid, const char *key, unsigned auth)
         return PC3_NET_ENODEV;
     }
 
-    if (!net_ready) {
-        net_set_pio_clkdiv();
-        net_busy = 1;
-        err = cyw43_arch_init();
-        if (!err) {
-            cyw43_arch_enable_sta_mode();
-            /* NO powersave, as the WebMite sets it (WiFi.c:258): the
-               default lets the radio doze between beacons, and the AP
-               drops unicast sent to a dozing client - measured here as
-               2 of 5 UDP datagrams lost board-to-board and 3-300 ms
-               ping jitter, both gone with the doze off.  TCP had been
-               hiding it behind retransmits. */
-            cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
-        }
-        net_busy = 0;
-        if (err) {
-            kprintf("cyw43: init failed %d\n", err);
-            return PC3_NET_EIO;
-        }
-        net_ready = 1;
-    }
+    err = net_init();
+    if (err)
+        return err;
 
     net_busy = 1;
     err = cyw43_arch_wifi_connect_async(ssid, key, authmap[auth]);
@@ -349,6 +366,101 @@ int pc3_net_status(struct net_status *st)
     }
     net_busy = 0;
     return 0;
+}
+
+/*
+ *	The scan: NETIOC_SCAN and NETIOC_SCANRD (pico_ioctl.h), for
+ *	"wifi scan" and so for MMBasic's WEB SCAN.
+ *
+ *	The table is NET_SCAN_MAX entries, 4.4K, from the heap - PSRAM -
+ *	taken at the first scan and kept.  scan_cb runs in the pump and
+ *	pc3_net_scan_read in a syscall, which the pump cannot interrupt
+ *	(see the lwIP notes below), so the two share it without a lock.
+ *	The driver reports the scan finished only after its last result,
+ *	so a read that finds it inactive has everything.
+ */
+static struct net_scan_ent *scan_tab;
+static int scan_n;
+
+static int scan_cb(void *env, const cyw43_ev_scan_result_t *r)
+{
+    struct net_scan_ent *e;
+    char name[33];
+    int i, len;
+
+    (void)env;
+    if (r == NULL || scan_tab == NULL)
+        return 0;
+    len = r->ssid_len > 32 ? 32 : r->ssid_len;
+    memcpy(name, r->ssid, len);
+    name[len] = 0;
+    /* the first report of each name, as the WebMite keeps (its strcmp,
+       so a name is what comes before any NUL in it).  memcmp of the
+       name and its NUL is the same test, and strcmp would be 442 bytes
+       of RAM the kernel otherwise does without. */
+    len = strlen(name) + 1;
+    for (i = 0; i < scan_n; i++)
+        if (memcmp(scan_tab[i].ssid, name, len) == 0)
+            return 0;
+    if (scan_n >= NET_SCAN_MAX)
+        return 0;
+    e = &scan_tab[scan_n++];
+    memcpy(e->ssid, name, sizeof(e->ssid));
+    e->auth = r->auth_mode;
+    e->rssi = r->rssi;
+    e->channel = r->channel;
+    memcpy(e->bssid, r->bssid, sizeof(e->bssid));
+    return 0;
+}
+
+/* Returns 0, or one of the PC3_NET_E* codes. */
+int pc3_net_scan(void)
+{
+    cyw43_wifi_scan_options_t opts;
+    int err;
+
+    if (!board_has_radio())
+        return PC3_NET_ENODEV;
+    err = net_init();
+    if (err)
+        return err;
+    if (scan_tab == NULL) {
+        scan_tab = malloc(NET_SCAN_MAX * sizeof(*scan_tab));
+        if (scan_tab == NULL)
+            return PC3_NET_EIO;
+    }
+    net_busy = 1;
+    if (cyw43_wifi_scan_active(&cyw43_state)) {
+        /* someone else's: theirs are the results to read */
+        net_busy = 0;
+        return 0;
+    }
+    scan_n = 0;
+    memset(&opts, 0, sizeof(opts));
+    err = cyw43_wifi_scan(&cyw43_state, &opts, NULL, scan_cb);
+    net_busy = 0;
+    return err ? PC3_NET_EIO : 0;
+}
+
+/* Up to max results from number from on, into dst; how many.  misc.c
+   asks for one at a time and uputs it.  *active: the scan is still
+   running. */
+int pc3_net_scan_read(struct net_scan_ent *dst, unsigned from,
+                      unsigned max, int *active)
+{
+    unsigned n = 0;
+
+    *active = 0;
+    if (!net_ready || scan_tab == NULL)
+        return 0;
+    net_busy = 1;
+    *active = cyw43_wifi_scan_active(&cyw43_state) ? 1 : 0;
+    net_busy = 0;
+    while (from + n < (unsigned)scan_n && n < max) {
+        memcpy(&dst[n], &scan_tab[from + n], sizeof(*dst));
+        n++;
+    }
+    return (int)n;
 }
 
 

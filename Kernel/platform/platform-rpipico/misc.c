@@ -1195,6 +1195,43 @@ int plt_dev_ioctl(uarg_t request, char *data)
            are not, so the caller can say which without guessing. */
         return netlw_tls_verifying();
     }
+    if (request == NETIOC_SCAN)
+    {
+        /* root, as NETIOC_UP: the first scan brings the radio up */
+        extern int pc3_net_scan(void);
+        int r;
+
+        if (esuper())
+            return -1;
+        r = pc3_net_scan();
+        if (r == 0)
+            return 0;
+        udata.u_error = (r == PC3_NET_ENODEV) ? ENODEV : EIO;
+        return -1;
+    }
+    if (request == NETIOC_SCANRD)
+    {
+        /* One result at a time through the stack and uput: 44 bytes
+           here rather than a buffer, and the last call made says
+           whether the scan is still running. */
+        extern int pc3_net_scan_read(struct net_scan_ent *, unsigned,
+                                     unsigned, int *);
+        struct net_scanrd rq;
+        struct net_scan_ent e;
+        int active;
+
+        if (uget(data, &rq, sizeof(rq)))
+            return -1;
+        for (rq.got = 0; ; rq.got++) {
+            if (pc3_net_scan_read(&e, (unsigned)rq.from + rq.got,
+                                  rq.got < rq.max, &active) != 1)
+                break;
+            if (uput(&e, rq.ent + rq.got, sizeof(e)))
+                return -1;
+        }
+        rq.active = (uint8_t)active;
+        return uput(&rq, data, sizeof(rq));
+    }
 #endif
     return -1;
 }

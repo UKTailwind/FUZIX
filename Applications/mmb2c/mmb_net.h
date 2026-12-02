@@ -49,6 +49,7 @@
 #define MMN_O_RDWR	2
 #define MMN_NETIOC_TLSCA 0x0043	/* pico_ioctl.h is the authority */
 #define MMN_NETIOC_STATUS 0x0041
+#define MMN_NETIOC_SCAN 0x0047
 
 /* Resolved by name: the board's libc, or bcrun's lc_ wrappers. */
 int socket(int __d, int __t, int __p);
@@ -115,6 +116,7 @@ int neterr(void);
 #define MMN_O_RDWR	O_RDWR
 #define MMN_NETIOC_TLSCA 0x0043
 #define MMN_NETIOC_STATUS 0x0041
+#define MMN_NETIOC_SCAN 0x0047
 
 #define mmn_socket(d, t, p)		socket(d, t, p)
 #define mmn_connect(fd, sa, l)		\
@@ -625,6 +627,82 @@ MMG_FN void mmg_web_connect_chk(void)
 		return;
 	if (mmg_web_link() != 3)
 		MM_RAISE("WIFI not connected");
+}
+
+/*
+ *	WEB SCAN [a%()] - cmd_web's SCAN (net/WiFi.c): "Performing wifi
+ *	scan", then a line for each network in reach, the first report of
+ *	each SSID, printed or into the LONGSTRING a%() with element 0 its
+ *	length.  Mapped onto "wifi scan", which prints the WebMite's own
+ *	lines (NETIOC_SCAN underneath).  Into the array they go as the
+ *	WebMite stores them, each ending CR LF, and like it one byte is
+ *	kept for a NUL: "Array too small" when they do not fit, or when
+ *	the array has fewer than two elements.  It needs no connection,
+ *	as on the WebMite since bd1a965.
+ *
+ *	The scan is started here, and only a board kernel with a radio
+ *	takes NETIOC_SCAN.  Anything else refuses it - the gates have no
+ *	/dev/sys, pc3host's has no such request (its STATUS reports the
+ *	PC's own network, link and all, so the link is no test), a Pico
+ *	Computer 2 has no radio - and the answer there is the banner and
+ *	nothing in reach, rather than running a "wifi" the machine does
+ *	not have.  wifi then reads this scan instead of starting another.
+ */
+MMG_FN void mmg_web_scan(MMINTEGER *a, int cells)
+{
+	char buf[128];
+	char *dst;
+	long cap, got = 0;
+	int fd, n, i, over = 0;
+
+	if (a != NULL && cells < 2)
+		MM_RAISE("Array too small");
+	mm_pr_nl();
+	mm_pr_s("\024" "Performing wifi scan");
+	mm_pr_nl();
+	if (a != NULL)
+		a[0] = 0;
+	fd = mmn_open_rw("/dev/sys");
+	if (fd < 0)
+		return;
+	n = mmn_ioctl(fd, MMN_NETIOC_SCAN, 0);
+	mmn_close(fd);
+	if (n < 0)
+		return;
+	mm_run_begin();
+	mm_run_arg("\004" "wifi");
+	mm_run_arg("\004" "scan");
+	if (a == NULL) {
+		mm_run_exec();
+		return;
+	}
+	fd = mm_run_pipe();
+	if (fd < 0)
+		return;			/* mm_run_pipe raised it */
+	dst = (char *)&a[1];
+	cap = (long)(cells - 1) * 8;
+	/* all of it read, whether or not it fits, so wifi is not left
+	   writing to a pipe nobody empties */
+	while ((n = (int)mm_run_pipe_read(fd, buf, (int)sizeof(buf))) > 0) {
+		for (i = 0; i < n && !over; i++) {
+			if (buf[i] == '\n') {
+				if (got + 2 >= cap) {
+					over = 1;
+					break;
+				}
+				dst[got++] = '\r';
+			} else if (got + 1 >= cap) {
+				over = 1;
+				break;
+			}
+			dst[got++] = buf[i];
+		}
+	}
+	if (mm_run_pipe_close(fd) < 0)
+		return;			/* wifi's own failure */
+	if (over)
+		MM_RAISE("Array too small");
+	a[0] = got;
 }
 
 #endif /* MMB_NET_H */

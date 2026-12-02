@@ -12297,6 +12297,16 @@ class Conv(object):
             self.emit('mm_run_arg(%s);' % key)
             self.emit('mm_run_exec();')
             return
+        if self.accept_kw('SCAN'):
+            # WEB SCAN [a%()] - the networks in reach, printed or into
+            # a LONGSTRING: "wifi scan" underneath (mmg_web_scan).
+            self.uses_net = True
+            if self.stmt_end():
+                self.emit('mmg_web_scan(NULL, 0);')
+                return
+            ptr, cells = self.lsref()
+            self.emit('mmg_web_scan(%s, %s);' % (ptr, cells))
+            return
         self.err("this WEB command is not implemented yet - the family "
                  "arrives in stages (PLAN-web.md)")
 

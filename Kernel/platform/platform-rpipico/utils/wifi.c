@@ -5,6 +5,7 @@
  *	wifi <ssid> <key> [auth]	join, and wait for an address
  *	wifi -f [file]			join using saved credentials
  *	wifi down			leave
+ *	wifi scan			the networks in reach
  *
  * auth is 0 open, 1 WPA-TKIP, 2 WPA2-AES (the default), 3 mixed.
  *
@@ -260,6 +261,53 @@ static int waitup(void)
     return 1;
 }
 
+/*
+ * The networks in reach, one line each in the WebMite's own format -
+ * which is what MMBasic's WEB SCAN prints and stores, since it runs
+ * this.  The kernel keeps the first report of each SSID; this reads
+ * them as they come and stops when the driver says the scan is over.
+ * A scan takes a few seconds; 20 is the give-up.
+ */
+static int scan(void)
+{
+    struct net_scan_ent ent[8];
+    struct net_scanrd rq;
+    int seen = 0, i, polls;
+
+    if (ioctl(sysfd, NETIOC_SCAN) < 0) {
+        perror("NETIOC_SCAN");
+        return 1;
+    }
+    for (polls = 0; polls < 200; polls++) {
+        memset(&rq, 0, sizeof(rq));
+        rq.ent = ent;
+        rq.from = (uint16_t)seen;
+        rq.max = sizeof(ent) / sizeof(ent[0]);
+        if (ioctl(sysfd, NETIOC_SCANRD, &rq) < 0) {
+            perror("NETIOC_SCANRD");
+            return 1;
+        }
+        for (i = 0; i < rq.got; i++) {
+            const struct net_scan_ent *e = &ent[i];
+
+            printf("ssid: %-32s rssi: %4d chan: %3d mac: "
+                   "%02x:%02x:%02x:%02x:%02x:%02x sec: %u\n",
+                   e->ssid, e->rssi, e->channel,
+                   e->bssid[0], e->bssid[1], e->bssid[2],
+                   e->bssid[3], e->bssid[4], e->bssid[5], e->auth);
+        }
+        seen += rq.got;
+        if (!rq.active && rq.got == 0)
+            return 0;
+        if (rq.got == 0) {
+            fflush(stdout);
+            usleep(100000);
+        }
+    }
+    fprintf(stderr, "wifi: the scan did not finish\n");
+    return 1;
+}
+
 int main(int argc, char *argv[])
 {
     struct net_join j;
@@ -281,6 +329,8 @@ int main(int argc, char *argv[])
         }
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "scan"))
+        return scan();
 
     memset(&j, 0, sizeof(j));
     if (!strcmp(argv[1], "-f")) {
@@ -300,7 +350,7 @@ int main(int argc, char *argv[])
             j.auth = (uint8_t)a;
         }
     } else {
-        fprintf(stderr, "usage: wifi [ssid key [auth] | -f [file] | down]\n");
+        fprintf(stderr, "usage: wifi [ssid key [auth] | -f [file] | down | scan]\n");
         return 1;
     }
 

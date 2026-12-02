@@ -3408,6 +3408,21 @@ program can call it to get a dropped link back, as on the WebMite
 joins that network for this run, without saving anything;
 `/etc/wifi.conf` remains the owner of the boot-time answer.
 
+`WEB SCAN` lists the networks in reach, after a line saying
+`Performing wifi scan`, one line each in the WebMite's format:
+
+    ssid: MYNETWORK                        rssi:  -61 chan:   6 mac: xx:xx:xx:xx:xx:xx sec: 5
+
+Each name appears once, with the first report of it. `WEB SCAN a%()`
+puts the lines in the LONGSTRING `a%()` instead, each ending CR LF,
+with `a%(0)` the length; `Array too small` if they do not fit (one
+byte is kept spare, as on the WebMite) or `a%()` has fewer than two
+elements. It needs no connection, and runs `wifi scan` underneath,
+so it needs root, as joining does. A scan takes a second or two and
+is one pass: a weak network can be in one list and not the next. On a
+PC, and on a Pico Computer 2, there is no radio to scan with: the
+list is empty.
+
 ### UDP
 
     WEB UDP SERVER PORT 7777          ' bind the receive socket
@@ -3588,7 +3603,7 @@ never in a program listing.
 
 ### What is not there
 
-`WEB MQTT`, the `STREAM` client forms, and `WEB SCAN` are not
+`WEB MQTT` and the `STREAM` client forms are not
 translated yet; each is refused by name at translate time, never
 silently accepted. The WebMite's hardware edge counters — `SETPIN
 FIN/CIN/PIN`, the flow-meter path — **work** (see the `SETPIN`
@@ -4177,7 +4192,8 @@ Without the file:
 
     # wifi MYNETWORK MYPASSWORD          joins, without saving anything
     # wifi                               reports what the radio is doing
-    # wifi -d                            disconnect
+    # wifi scan                          lists the networks in reach
+    # wifi down                          disconnect
 
 **Bringing the radio up stops the machine for about half a second.**
 The kernel uploads 230 KB of firmware to the chip, and a Fuzix system
@@ -4631,7 +4647,8 @@ tell you there is no radio.
 # wifi                         what the radio is doing
 # wifi -f                      join the network in /etc/wifi.conf
 # wifi MYSSID MYKEY            join without using the file
-# wifi -d                      disconnect
+# wifi scan                    the networks in reach
+# wifi down                    disconnect
 # ntpdate -s time.cloudflare.com   set the clock (-s, or it only prints)
 # ping -c 4 8.8.8.8            ICMP, with round-trip times
 # dig example.com              look up a name

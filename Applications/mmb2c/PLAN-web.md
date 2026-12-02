@@ -223,7 +223,7 @@ already exists as proven binaries and ioctls.
 | `WEB CONNECT ssid$, pass$ ...` | `NETIOC_UP` join, **not persisted** — a program joins for its run; /etc/wifi.conf stays the owner of the boot-time answer.  Divergence, documented |
 | `WEB NTP [offset [,server$]]` | spawn `ntpdate -s` via the existing `mm_run_pipe` machinery; apply offset by setting the clock to UTC+offset afterwards, because MMBasic's clock *is* local time.  No new code beyond argv building |
 | `WEB PING addr$ [,count]` | spawn ping(8) via mm_run_pipe, print its output |
-| `WEB SCAN [a%()]` | **deferred**: needs a new `NETIOC_SCAN` kernel ioctl (cyw43_wifi_scan + result buffering).  Modest, but kernel work with no dependent below it — its own later item |
+| `WEB SCAN [a%()]` | **done 12-02**: `NETIOC_SCAN`/`NETIOC_SCANRD` in the kernel (cyw43_wifi_scan, the first report of each SSID kept), `wifi scan` printing the WebMite's lines, `mmg_web_scan` running it - printed, or into the LONGSTRING with CR LF.  A PC has no `NETIOC_SCAN`: an empty list |
 | `MM.INFO(IP ADDRESS)` | NETIOC_STATUS → dotted quad (mmb_net.h) |
 | `MM.INFO(TCP PORT / UDP PORT / MAX CONNECTIONS / WIFI STATUS)` | program-side state / NETIOC_STATUS |
 
@@ -769,8 +769,9 @@ real WebMite (user hardware), and the browser email test.
 the Migrating-a-WebMite-program section), C manual (sockets for cc
 users), coverage list regeneration.
 
-Later, separately: MQTT (§8), WEB SCAN's kernel ioctl, the
-counting-input kernel facility (§12.3), computed page filenames.
+Later, separately: MQTT (§8), the counting-input kernel facility
+(§12.3), computed page filenames.  (WEB SCAN's kernel ioctl: done
+12-02.)
 
 ---
 

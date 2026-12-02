@@ -205,11 +205,19 @@ and a userland tool:
     NETIOC_UP      0x0040   struct net_join    power up, start joining
     NETIOC_STATUS  0x0041   struct net_status  link state, MAC, lease, RSSI
     NETIOC_DOWN    0x0042                      leave
+    NETIOC_SCAN    0x0047                      start a scan (or join one running)
+    NETIOC_SCANRD  0x0048   struct net_scanrd  results from n on; still scanning?
 
     utils/wifi.c:  wifi                     status
                    wifi <ssid> <key> [auth] join and wait for an address
                    wifi -f [file]           join from /etc/wifi.conf (0600)
                    wifi down
+                   wifi scan                the networks in reach
+
+The scan keeps the first report of each SSID, up to 100, in a table
+taken from the PSRAM heap at the first scan; `wifi scan` reads it as it
+fills and stops when the driver says the scan is over (a second or
+two). It is what MMBasic's `WEB SCAN` runs.
 
 **Joining is asynchronous.** `NETIOC_UP` starts the association and
 returns; the waiting is done by `wifi`, polling `NETIOC_STATUS` once a
