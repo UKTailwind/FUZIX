@@ -34,12 +34,20 @@ present means Pico Computer 3, absent means Pico Computer 2. The
 practical difference is the SD card wiring, handled automatically; the
 boot banner names the detected board.
 
+**pc3host** is the same environment on a Linux or Windows PC: `mmbc`,
+`cc`, `bcrun`, `mmbedit`, the image tools and the players, with the
+display in a window. A translated program runs there unchanged. A PC
+has memory and ports the board does not, so a few things are there
+alone, each marked "on a PC" where it is described: `MODE 3`,
+framebuffer `2` and the live layers, the raster commands, and serial
+ports.
+
 Headline specification as configured here:
 
 * CPU at 378 MHz, which is what the video timings are cut from: the
   text console lands on 640x480 at exactly 60.0 Hz and the graphics
   modes on 1024x768 at 70.6 Hz
-* 340 KB of program RAM managed as 4 KB pages, with the 8 MB PSRAM
+* 336 KB of program RAM managed as 4 KB pages, with the 8 MB PSRAM
   behind it — up to 64 concurrent processes, and a single process may
   have about 292 KB of it. A swapped-out process is a PSRAM allocation
   the size of the process, not a slot on a device, so nothing is
@@ -230,11 +238,14 @@ Flashing does not touch the SD card.
 
 ## Writing the SD card
 
-Fuzix boots from a ready-made card image, `pc3-sd.img` (978 MB, about
-4.9 MB compressed for download). Write it to a card of **1 GB or
-larger** with any raw-image tool — Raspberry Pi Imager ("use custom
-image"), Win32DiskImager, balenaEtcher, or `dd` on Linux/macOS. **The
-whole card is overwritten.**
+Fuzix boots from a ready-made card image, downloaded as
+`pc3-sd-cc.img.gz` (about 8 MB compressed, 978 MB once expanded).
+Write it to a card of **1 GB or larger** with any raw-image tool —
+Raspberry Pi Imager ("use custom image"), Win32DiskImager,
+balenaEtcher, or `dd` on Linux/macOS. Raspberry Pi Imager and
+balenaEtcher take the `.gz` as it is; for Win32DiskImager or `dd`,
+decompress it to `pc3-sd-cc.img` first. **The whole card is
+overwritten.**
 
 The image lays the card out as three partitions:
 
@@ -270,7 +281,8 @@ copied. `mkcard.sh` decides the layout, and its `FAT_MB` and `ROOT_MB`
 settings are the only place the partition sizes are written down.
 
 Partition 1 ships unformatted: format it as **FAT or FAT32 (not
-exFAT)** in Windows before first use — see section 6. Partition 2 is
+exFAT)** in Windows before first use — see
+[The FAT partition](#fat). Partition 2 is
 Fuzix's own filesystem format; no desktop OS can mount it, which is
 why the FAT partition and the `fat` command exist.
 
@@ -512,7 +524,8 @@ SOUND &201,-15,53,20:SOUND &202,-15,69,20:SOUND &203,-15,81,20
 ```
 
 Channels 1–3 are square-wave tones, channel 0 is noise. Each channel
-queues up to 8 notes; `&1x` in the channel number flushes the queue.
+queues up to 16 notes, as on a PicoMite; `&1x` in the channel number
+flushes the queue.
 `&Sxx` holds the note until S *other* channels carry the same sync
 mark, so a three-note chord wants `&2xx` on each channel — `&1xx`
 releases in pairs, playing two notes and leaving the third waiting
@@ -701,7 +714,7 @@ precision, `sin` `cos` `tan` `asin` `acos` `atan` `atan2` `sinh`
 at machine speed whatever the calling code is.
 
 `malloc` takes its memory from the PSRAM, not from the program's own
-340 KB, so a C program can allocate far more than it could hold
+336 KB, so a C program can allocate far more than it could hold
 itself. It is asked for once when the program loads; set
 `BCRUN_HEAP` to a size in KB in the environment to change how much.
 
@@ -974,6 +987,21 @@ when the routine returns, so a recursive routine sees its own copy at
 every level. `STATIC` locals are unaffected — they are meant to outlive
 the call, so they stay where they were.
 
+`FORMAT$(n, fmt$)` is MMBasic's: one C-style specifier, `%f`, `%e` or
+`%g` (or their capitals), with the flags `-`, `+`, space, `#` and `0`, a
+width and a precision, and any text around it. The digits are exact, as
+PicoMite V8.00.00b3 makes them: the binary value is rounded once and a
+tie goes to the even digit, so `FORMAT$(0.125, "%.2f")` is `0.12` and
+`FORMAT$(0.375, "%.2f")` is `0.38`, as C's `printf` gives them. The
+precision is 4 when it is left out — `FORMAT$(1/3, "%f")` is `0.3333` —
+and one over 30 is taken as 30. Infinity and NaN print as `inf` and
+`nan` (`INF` and `NAN` with a capital letter), never padded with zeros.
+`STR$` and `PRINT` keep MMBasic's own formatting, good to about 15
+digits.
+
+`BASE$(base, n [, digits])` is `HEX$` in any base from 2 to 36:
+`BASE$(3, 10)` is `101`.
+
 The one thing to remember is that a translated program is a *program*,
 not an interactive session: there is no editor, no `RUN`, no immediate
 mode. You edit the `.bas` file, translate, compile and run — which is
@@ -1031,13 +1059,19 @@ CIRCLE 160, 120, 60, , , RGB(WHITE), RGB(BLUE)
 PIXEL 10, 10, RGB(RED)
 ```
 
-Two modes are available, chosen to match the VGA builds of MMBasic and
-the first two HDMI modes:
+Three modes are available, chosen to match the VGA builds of MMBasic and
+the first three HDMI modes. The third is on a PC only:
 
 | `MODE` | Resolution | Colours |
 |--------|------------|---------|
 | `MODE 1` | 640×480 | monochrome |
 | `MODE 2` | 320×240 | 16, from MMBasic's RGB121 set |
+| `MODE 3` | 640×480 | 16, as `MODE 2`; on a PC only |
+
+`MODE 3`'s framebuffer is 150 KB, more memory than the board's kernel
+has, so only pc3host's display has the mode. On the board, `MODE 3`
+stops the program with "MODE 3 is not available on this machine"
+rather than letting it draw on in the mode it was in.
 
 `RESOLUTION 640`, or `640x480`, with or without a speed, is `MODE 1`:
 an HDMI PicoMite rebuilds its picture for the resolution and then sets
@@ -1046,11 +1080,11 @@ refresh rate, which a program cannot see. Any other resolution is
 refused when the program is translated.
 
 **That table is the whole difference between them.** Everything else
-behaves identically in the two modes — console output, `PRINT`, `PRINT
+behaves identically in the three modes — console output, `PRINT`, `PRINT
 @`, `TEXT`, `INPUT` and its echo — and identically to a PicoMite with
 `OPTION LCDPANEL CONSOLE`, subject to `OPTION CONSOLE`.
 
-In both, a `MODE` statement means the program has taken the screen:
+In each, a `MODE` statement means the program has taken the screen:
 `PRINT` draws glyphs at `MM.INFO(HPOS)`/`VPOS` — MMBasic's `CurrentX`
 and `CurrentY`, the same pen `TEXT` and `PRINT @` move — and the
 kernel's own console stops painting on the display until the program
@@ -1136,7 +1170,7 @@ MAP SET                        ' ... and apply, all at once
 |---|---|
 | `MAP(n) = colour` | set entry `n`, 0 to 15. **Nothing changes yet** |
 | `MAP SET` | apply the collected palette, during the frame blanking |
-| `MAP RESET` | back to the mode's own sixteen |
+| `MAP RESET` | back to the mode's own sixteen, also at the blanking |
 | `MAP MAXIMITE` | the original Colour Maximite's sixteen |
 | `MAP GRAYSCALE` | sixteen greys, 0 to 255 in steps of 17 (`GREYSCALE` too) |
 
@@ -1159,6 +1193,15 @@ MMBasic does; it is the inverse of the fixed rule that turns a colour
 into an entry number. That rule is bit extraction — one bit of red, two
 of green, one of blue — and it does **not** depend on the palette, so
 remapping never moves where new drawing lands.
+
+On a PC, `PIXEL(x, y)` takes no notice of remapping either: in `MODE 2`
+and `MODE 3` it gives a fixed colour for the entry the pixel holds,
+MMBasic's own — `&H004000` and `&H008000` for the two mid greens — so
+what a program drew reads back the same whatever the palette shows,
+even faded to black. The board's kernel does not do this yet: there
+`PIXEL()` gives the colour the screen shows, through the palette as
+`MAP` left it. `SAVE IMAGE` and `SAVE PNG` write the colours the screen
+shows on both.
 
 `MAP` needs a 16-colour mode; in `MODE 1` it is an error.
 
@@ -1462,12 +1505,15 @@ LOOP WHILE INKEY$ = ""
 | | |
 |---|---|
 | `FRAMEBUFFER CREATE` | make the off-screen buffer, blank |
-| `FRAMEBUFFER LAYER` | make the layer, blank |
-| `FRAMEBUFFER WRITE N` \| `F` \| `L` | send drawing to the screen, the buffer, or the layer |
-| `FRAMEBUFFER COPY s, d [, B]` | `s` and `d` each `N`, `F` or `L`; `B` starts at the top of the frame |
-| `FRAMEBUFFER MERGE [colour]` | the layer over the buffer, onto the screen |
-| `FRAMEBUFFER CLOSE [F` \| `L]` | give one back |
+| `FRAMEBUFFER CREATE 2` | make framebuffer 2, blank (on a PC: see below) |
+| `FRAMEBUFFER LAYER [colour]` | make the layer, filled with its transparent colour (0 if none given) |
+| `FRAMEBUFFER LAYER TOP [colour]` | make the top layer, likewise (on a PC) |
+| `FRAMEBUFFER WRITE N` \| `F` \| `L` \| `2` \| `T` | send drawing to the screen, a buffer, or a layer |
+| `FRAMEBUFFER COPY s, d [, B]` | `s` and `d` each `N`, `F`, `L`, `2` or `T`; `B` starts at the top of the frame |
+| `FRAMEBUFFER MERGE [colour] [, B]` | framebuffer 2 over `F` onto the screen; with no 2, the layer over `F` |
+| `FRAMEBUFFER CLOSE [F` \| `L` \| `2` \| `T]` | give one back; `CLOSE` alone gives them all back |
 | `FRAMEBUFFER WAIT` | wait for the top of the frame |
+| `FRAMEBUFFER WARPH`, `WARPV`, `AFFINE`, `SPAN` | every row or column of one buffer moved, turned or cut on the way to another (on a PC: [below](#raster)) |
 
 Everything that draws follows `WRITE`, `CLS` included — so `CLS` while
 writing to `F` clears the buffer and leaves the picture on the screen
@@ -1499,6 +1545,29 @@ somewhere near 4.4 ms against the 17 ms the display gives you, and
 `COPY ... ,B` holds the loop to the refresh rate: 59 frames a second,
 with room for roughly three times as much drawing before one is
 dropped.
+
+`INKEY$` returns the key that has been pressed, or `""` if none has,
+without waiting — which is how the loop above ends. It leaves the
+terminal as it found it, so `INPUT` still works afterwards and a
+program stopped with Ctrl-C does not take the shell's echo with it.
+
+A cursor or function key reaches a terminal as an escape sequence of
+several bytes, and `INKEY$` reassembles it and gives back the single
+code MMBasic gives, so the PicoMite idiom works unchanged:
+
+```basic
+DO
+  k$ = INKEY$
+  IF k$ = CHR$(&H80) THEN PRINT "up"
+  IF k$ = CHR$(&H91) THEN PRINT "F1"
+LOOP UNTIL k$ = "q"
+```
+
+The codes are MMBasic's: `&H80`–`&H83` for up, down, left and right,
+`&H84` insert, `&H86` home, `&H87` end, `&H88`/`&H89` page up and
+down, `&H7F` delete, and `&H91`–`&H9C` for F1 to F12. A sequence it
+does not recognise comes back byte by byte behind its escape, so
+nothing is lost — and a bare `ESC` is still `CHR$(27)`.
 
 ### The layer
 
@@ -1585,28 +1654,66 @@ buffer in the RAM the display DMAs from, which on this machine is 40K
 taken off every program forever, whether it uses a layer or not. The
 reasoning is written out in `PC3-LAYER-MERGE.md` in the source tree.
 
-`INKEY$` returns the key that has been pressed, or `""` if none has,
-without waiting — which is how the loop above ends. It leaves the
-terminal as it found it, so `INPUT` still works afterwards and a
-program stopped with Ctrl-C does not take the shell's echo with it.
+### Framebuffer 2 and the live layers, on a PC
 
-A cursor or function key reaches a terminal as an escape sequence of
-several bytes, and `INKEY$` reassembles it and gives back the single
-code MMBasic gives, so the PicoMite idiom works unchanged:
+A PC has the memory the board does not, so there — pc3host, on Linux
+and Windows — the VGA and HDMI PicoMite's buffers are all present, and
+work as they do on that firmware:
+
+- `FRAMEBUFFER CREATE 2` makes a second framebuffer, `2`.
+- `FRAMEBUFFER LAYER [colour]` and `LAYER TOP [colour]` make the layers
+  `L` and `T`, which are shown **live** over the screen, as the firmware's
+  scanout shows them: in `MODE 2` the top layer over the layer over `N`,
+  each skipping its own transparent colour; in `MODE 3` the layer over
+  `N`; in `MODE 1` the layer ORed into it. Nothing needs to be merged.
+  `PIXEL()` and `SAVE IMAGE` still read `N` alone, as there.
+- `FRAMEBUFFER MERGE [colour] [, B]` puts `2` over `F` onto the screen,
+  the colour (0 if left out) seen through; `B` waits for the top of the
+  frame first.
+
+A program that never makes a `2` and merges the layer is using the TFT
+model above, and it still works as it always has: its `MERGE` puts the
+layer over `F`, and from that `MERGE` on its layer is merged rather than
+shown live, so a sprite moving in the layer is not seen twice. The board
+refuses `CREATE 2` and `LAYER TOP` ("Framebuffer 2 not available",
+"Layer Top not available") and never shows a layer live.
+
+### Moving every row: `WARPH`, `WARPV`, `AFFINE` and `SPAN` {#raster}
+
+MMBasic V8's raster commands copy one buffer to another — any of `N`,
+`F`, `L`, `2` and `T` — and move, turn or cut each row or column on the
+way, each by its own entry in an integer array: a racing road, parallax,
+a ripple, a picture turned and zoomed, a floor in perspective, a torch
+in the dark. They are the PicoMite's, argument for argument and error
+for error:
 
 ```basic
-DO
-  k$ = INKEY$
-  IF k$ = CHR$(&H80) THEN PRINT "up"
-  IF k$ = CHR$(&H91) THEN PRINT "F1"
-LOOP UNTIL k$ = "q"
+FRAMEBUFFER WARPH from, to, xoff%() [,step] [,first] [,phase] [,edge] [,transparent] [,rows%()]
+FRAMEBUFFER WARPV from, to, yoff%() [,step] [,first] [,phase] [,edge] [,transparent]
+FRAMEBUFFER AFFINE from, to, u%(), v%(), du%(), dv%() [,step] [,first] [,left] [,width] [,edge] [,transparent]
+FRAMEBUFFER SPAN from, to, left%(), right%() [,step] [,first] [,fill] [,transparent] [,outside]
 ```
 
-The codes are MMBasic's: `&H80`–`&H83` for up, down, left and right,
-`&H84` insert, `&H86` home, `&H87` end, `&H88`/`&H89` page up and
-down, `&H7F` delete, and `&H91`–`&H9C` for F1 to F12. A sequence it
-does not recognise comes back byte by byte behind its escape, so
-nothing is lost — and a bare `ESC` is still `CHR$(27)`.
+The PicoMite User Manual's entries and the Game Development Guide's
+sections on raster effects describe them, and the PicoMite's
+`Bas/warp_demo.bas` shows every one of them; it runs here unchanged in
+`MODE 2`. So do `BLIT RESIZE`, which its mosaic uses, and `MATH SCALE`,
+`MATH ADD` and `MATH CLAMP` from a float array into an integer one,
+which is how such a program makes its tables. They work in `MODE 2` and
+`MODE 3`; `MODE 1` is refused ("Not available in mode 1"). The pixels
+are moved by the display server on a PC; the board's kernel does not
+have them yet, and a program there is told "FRAMEBUFFER WARPH is not
+available on this machine".
+
+    BLIT RESIZE from, to, sx, sy, sw, sh, dx, dy, dw, dh [, transparent]
+
+scales the `sw`×`sh` rectangle at `sx, sy` of one buffer onto the
+`dw`×`dh` rectangle at `dx, dy` of another, leaving out pixels of the
+`transparent` colour (0 to 15, -1 for none, the default). A source not
+inside the screen is "Number out of bounds"; a width or height below 1
+draws nothing. On the board it is "BLIT RESIZE is not available on this
+machine". `BLIT FRAMEBUFFER` and `BLIT FLASH` with a width or height
+below 1 draw nothing too, as on a PicoMite.
 
 ## Tiles and their sprites: `TILEMAP`
 
@@ -1648,9 +1755,10 @@ DATA 1, 1, 1, 1, 2, 0, 0, 0
 | | |
 |---|---|
 | `TILEMAP CREATE label, id, slot, tw, th, tpr, cols, rows` | map `id` (1–4) from the `DATA` at `label`: `cols`×`rows` tile numbers, row by row; tiles `tw`×`th` pixels, `tpr` of them across the image in `slot` |
+| `TILEMAP LOAD file$, id, slot, tw, th, tpr` | as `CREATE`, the map from a text file: its width and height, then the tile numbers row by row, separated by commas, spaces, tabs or line ends, `'` or `#` starting a comment; `.map` when the name has no extension. A bad file leaves the map as it was |
 | `TILEMAP ATTR label, id, n` | `n` attribute words from the `DATA` at `label`, one per tile TYPE — tile 1 first |
 | `TILEMAP SET id, col, row, tile` | change one cell (0-based column and row) |
-| `TILEMAP DRAW id, dest, vx, vy, sx, sy, vw, vh [, t]` | draw the tiles under the `vw`×`vh` window at world pixel `vx, vy`, with its corner at `sx, sy` on `N`, `F` or `L`; `t` is a colour index (0–15) to see through, -1 for none |
+| `TILEMAP DRAW id, dest, vx, vy, sx, sy, vw, vh [, t]` | draw the tiles under the `vw`×`vh` window at world pixel `vx, vy`, with its corner at `sx, sy` on `N`, `F`, `L`, `2` or `T`; `t` is a colour index (0–15) to see through, -1 for none |
 | `TILEMAP SCROLL id, dx, dy` | move the remembered viewport, clamped to the world |
 | `TILEMAP VIEW id, x, y` | set it outright |
 | `TILEMAP DESTROY id` | free one map; `TILEMAP CLOSE` frees them all, sprites too |
@@ -1694,10 +1802,10 @@ they surprise you:
   their attribute tables) reads as its value, as MMBasic's `READ`
   does — wherever in the program the `CONST` is declared.
 
-Every `TILEMAP` statement wants an RGB121 screen (`MODE 2`); in `MODE
-1` it says so, as MMBasic does. The map lives in memory as long as
-the program runs, and `TILEMAP CLOSE` at the end is manners rather
-than a necessity.
+Every `TILEMAP` statement wants an RGB121 screen (`MODE 2`, or `MODE 3`
+on a PC); in `MODE 1` it says so, as MMBasic does. The map lives in
+memory as long as the program runs, and `TILEMAP CLOSE` at the end is
+manners rather than a necessity.
 
 ### `FLASH LOAD IMAGE`
 
@@ -1712,6 +1820,44 @@ colours arrives as you drew it, and one made on the machine with `SAVE
 IMAGE` (which is how Breakout makes its bricks) round-trips exactly.
 The decoding is `loadimage`'s, in another process, so a program that
 never loads a picture carries none of it.
+
+## Sprites: `SPRITE` {#sprites}
+
+The `SPRITE` family is the PicoMite's `Sprite.c`, with the fixes that
+firmware made in October 2026 (its issues #64 to #93).
+
+    SPRITE LOADBMP [#]n, f$ [, x, y, w, h]
+    SPRITE LOADPNG [#]n, f$ [, transparent [, cutoff [, x, y, w, h]]]
+
+load a sprite from a picture, or from the `w`×`h` part of it at `x, y`,
+which is how one tile is cut from a sheet; any argument may be left
+blank, and a part outside the picture is `Coordinates`. Colour index 0
+is see-through in a sprite, which is why `transparent` defaults to 0:
+the picture's see-through pixels land on it. `SPRITE LOADPNG`'s
+`cutoff` is 30 by default where `LOAD PNG`'s is 20, as on a PicoMite. A
+load that fails leaves the sprite free for the next. What a program can
+see:
+
+* Each screen edge a sprite meets is a collision entry of its own —
+  `&HF1` left, `&HF2` top, `&HF4` right, `&HF8` bottom — so a sprite in
+  a corner has two, while there is room among its four.
+* `SPRITE SWAP` draws the new image over the background saved under the
+  old one, so nothing of the old shows where the new is transparent.
+* `SPRITE WRITE` stamps a copy and leaves the sprite where it was, its
+  saved background untouched.
+* A sprite shown turned (orientations 4 to 7) stays opaque on every
+  redraw, `SHOW SAFE` included, and `SHOW SAFE` of a sprite already
+  showing can change its layer.
+* `SPRITE COPY n, m, count` is "Invalid copy count" if the copies would
+  pass sprite 64; `SPRITE LOAD` may load sprite 64, refuses a width
+  over 255, and will not load over a copy or over a sprite that has
+  copies.
+* `SPRITE(B, n)` compares a showing sprite's opaque pixels with the
+  background saved under it: 0 if none of that background is opaque, 1
+  if some is, 2 if some lies inside the sprite's own shape.
+  `SPRITE(B, n, side)`, `side` 0 to 7, gives the extents that answer
+  found, as the PicoMite's sprite manual describes them. A sprite not
+  showing answers 0.
 
 ## Solid shapes in 3D: `DRAW3D`
 
@@ -1776,16 +1922,31 @@ nothing for them:
 ```basic
 SAVE IMAGE "shot.bmp"                      ' the whole screen
 SAVE IMAGE "part.bmp", 160, 120, 320, 240  ' x, y, w, h
+SAVE PNG "shot"                            ' the same, as shot.png
 LOAD IMAGE "shot.bmp"                      ' at 0,0
 LOAD IMAGE "shot.bmp", 160, 120            ' at x,y
 LOAD IMAGE "shot"                          ' .bmp is added for you
 ```
 
+**`SAVE IMAGE` writes the smallest BMP that holds the picture**, as a
+PicoMite does (`SAVE COMPRESSED IMAGE` is the same command). The
+colours are counted first: 16 or fewer make a 4-bit file with a palette
+of just those colours and RLE compression, and up to 256 an 8-bit one.
+Every PC3 screen qualifies, so a whole `MODE 2` screen that was 230K is
+typically 3 or 4K, and `MODE 1`'s 900K about 7K — and `LOAD IMAGE`
+reads them back exactly. They are standard `BI_RLE4`/`BI_RLE8` files,
+byte for byte what a PicoMite writes for the same screen.
+
+**`SAVE PNG`** takes the same arguments and writes an 8-bit RGB PNG,
+adding `.png` to a name with no extension. It is usually smaller again,
+and `LOAD PNG` reads it back exactly.
+
 A name with **no extension** gets `.bmp`, as MMBasic's
 `AppendDefaultExtension` does, so a program written for a PicoMite
 needs no edit. A dot inside a directory name does not count — only the
-last part of the path is looked at. The same rule serves `SPRITE
-LOADBMP` and `BLIT LOAD`.
+last part of the path is looked at. The same rule serves `SAVE IMAGE`
+(`SAVE IMAGE "pic"` writes `pic.bmp`, which `LOAD IMAGE "pic"` reads),
+`SPRITE LOADBMP` and `BLIT LOAD`.
 
 `LOAD IMAGE` takes MMBasic's full syntax including the dither mode and
 the source rectangle:
@@ -1795,8 +1956,12 @@ LOAD IMAGE fname$ [,x] [,y] [,mode] [,ximage] [,yimage] [,wimage] [,himage]
 ```
 
 The decoder is MMBasic's, so it reads 1, 4, 8, 16, 24 and 32-bit BMPs,
-`BI_BITFIELDS`, and RLE4/RLE8 compression. Dithering is *optional*, as
+`BI_BITFIELDS` (in the V4 and V5 headers too, which is how GIMP writes
+RGB565), and RLE4/RLE8 compression. Dithering is *optional*, as
 in MMBasic — omit the mode and the image is mapped without it.
+
+Any argument may be left blank to keep its default, in every `LOAD`
+form: `LOAD IMAGE "pic", , , 4`.
 
 `LOAD BMP` is accepted as a synonym for `LOAD IMAGE`, as in the
 reference.
@@ -1824,18 +1989,23 @@ still resident in memory.
 ### `LOAD PNG`
 
 ```
-LOAD PNG fname$ [,x] [,y] [,transparent] [,cutoff]
+LOAD PNG fname$ [,x] [,y] [,transparent] [,cutoff] [,ximage] [,yimage]
 ```
 
-MMBasic's own upng, as the `loadpng` program.
+MMBasic's own upng, as the `loadpng` program. It reads 8-bit RGBA,
+RGB, grey and grey with alpha, and indexed PNGs at any depth: what
+PicoMite's `SAVE PNG` writes, and most other things. 16-bit channels,
+1, 2 and 4-bit grey, and interlaced files are refused, as they are on a
+PicoMite. A `tRNS` colour key on an RGB or grey picture is ignored, so
+the picture is opaque.
 
 **`transparent` decides what happens to see-through pixels, and its
 default will surprise you the first time.** As in the reference it
 defaults to **0**, which is the palette's black — so a PNG with a
 transparent surround lands on screen inside a black box. That is what a
 PicoMite does, and it is deliberate: the same default is what makes
-`SPRITE LOADPNG` work (see below). To let the screen show through
-instead, pass **-1**:
+`SPRITE LOADPNG` work (see [Sprites](#sprites)). To let the screen show
+through instead, pass **-1**:
 
 ```basic
 CLS RGB(255,255,255)
@@ -1846,17 +2016,25 @@ LOAD PNG "apple.png"               ' a black box around it
 `cutoff` is the alpha value above which a pixel counts as opaque, 1 to
 254, default 20.
 
+A picture bigger than the screen is cropped to it, as `LOAD BMP` and
+`LOAD JPG` crop. `ximage` and `yimage` say which part is shown: the
+picture's column `ximage`, row `yimage` goes at `x`, `y`, and an offset
+outside the picture is refused with `Coordinates`. `.png` is added to a
+name with no extension, and any argument may be left blank to keep its
+default: `LOAD PNG "map", 0, 0, , , 200, 100`.
+
 Note that an *opaque* black pixel is drawn black whichever you choose —
 nothing can tell "background" from "black" once the alpha channel says
 opaque. If a picture has an unwanted dark surround even with `-1`, the
 file has an opaque background rather than an alpha one.
 
 `LOAD PNG` needs the PSRAM arena and says so if a kernel cannot provide
-one. PNG cannot be decoded a piece at a time — its filters refer to the
-row above and its compressed stream is one window over the whole image —
-so the entire picture is inflated before any of it can be drawn: about
-300 KB for a full screen, twice the whole process pool. The reference
-has the same constraint and offers `LOAD PNG` only on RP2350 for it.
+one. PNG's filters refer to the row above and its compressed stream is
+one window over the whole image, so `loadpng` inflates the entire
+picture before drawing any of it: about 300 KB for a full `MODE 2`
+screen. The PicoMite now decodes a piece at a time, so that its own
+`PLAY` is not starved; here the decoder is a process of its own and the
+sound is the kernel's, so the whole-image decode stays.
 
 ## Music: `PLAY MP3`, `PLAY WAV`, `PLAY FLAC`, `PLAY SOUND`, `PLAY TONE`, `PLAY MODFILE` {#music}
 
@@ -1972,9 +2150,12 @@ The BBC Micro's `SOUND` and `ENVELOPE`, as the PicoMite has them, on
 the same synthesiser BBC BASIC plays here. `SOUND` takes the channel
 word (`&HSFC`: sync, flush, channel), an amplitude of -15 to 0 or an
 envelope 1 to 16, a pitch of 0 to 255 and a duration in twentieths of a
-second (255 is for ever). A channel whose queue is full is waited out,
-as the BBC waited. `ENVELOPE` takes its fourteen numbers in the BBC's
-order. `PLAY STOP` silences it and empties the queues.
+second (255 is for ever). Each channel queues 16 notes, as on a
+PicoMite; one whose queue is full is waited out, as the BBC waited, and
+`MM.INFO(BBC BUFFER [channel])` says how many more a channel will take
+before that happens (with no channel, the fewest of the four).
+`ENVELOPE` takes its fourteen numbers in the BBC's order. `PLAY STOP`
+silences it and empties the queues.
 
 ### The synthesiser: `PLAY SOUND` and `PLAY TONE`
 
@@ -1992,7 +2173,9 @@ it. Four voices, each with an independent left
 and right side; channels are `L`, `R`, `B` or `M`, and the types are
 `S`ine, `Q` (square), `T`riangle, `W` (sawtooth), `P`eriodic noise,
 `N` (white noise) and `O`ff. Frequency is 1 Hz to 20 kHz, volume 0 to
-25. `PLAY TONE` takes left and right frequencies and an optional
+25. For `N` the "frequency" is how many samples each random level
+holds, as in MMBasic: 100 holds each level for 100 samples at 44.1 kHz,
+so a larger number gives a lower rumble. `PLAY TONE` takes left and right frequencies and an optional
 duration in milliseconds, rounded down to whole cycles as MMBasic
 rounds it; no duration means until further notice. The square and
 sawtooth are band-limited (polyBLEP), so they hold a pure pitch at
@@ -2020,16 +2203,39 @@ sound with it.
 PLAY MODFILE "/root/ptetris.mod"
 PAUSE 5000
 PLAY MODSAMPLE 3, 4             ' fire sample 3 on channel 4, over the music
+PLAY MODSAMPLE 10, 1, 40, 16000, -100, LOOP   ' an engine on the left, until stopped
+PLAY MODSAMPLE CHANGE 1, , 20000, 0           ' higher, and in the middle
+PLAY MODSAMPLE STOP 1
 PLAY STOP
 ```
 
 `PLAY MODFILE` plays ProTracker modules at 22 kHz through the hxcmod
 tracker, the whole file staged in PSRAM. Like MP3 it runs as its own
-program and does not wait. `PLAY MODSAMPLE n, ch [, vol]` asks the
-*running* player to mix one of the module's own samples over the
-music - MMBasic's game sound-effect trick - with nothing loaded and
-nothing interrupted. With a completion interrupt the module plays
+program and does not wait. With a completion interrupt the module plays
 once; otherwise it loops until `PLAY STOP`.
+
+`PLAY MODSAMPLE n, ch [, vol] [, rate] [, pan] [, LOOP]` asks the
+*running* player to mix one of the module's own samples (1 to 31) over
+the music on effect channel 1 to 4 - MMBasic's game sound-effect trick -
+with nothing loaded and nothing interrupted. As on a PicoMite with
+V8.00.00b2:
+
+* `vol` is 0 to 64, default 64; 0 and 1 are both the quietest
+* `rate` is the sample's playback rate, 150 to 500000, default 16000
+* `pan` is -100 (left speaker only) to 100 (right only), default 0
+  (both at full volume); in between, the far speaker is turned down
+* `LOOP` plays the sample's own loop, or the whole sample if it has
+  none, over and over until stopped; it may end the list after any
+  argument from the channel on
+* any argument after the channel may be left empty to take its default
+
+`PLAY MODSAMPLE CHANGE ch [, vol] [, rate] [, pan]` changes a playing
+sample where it is, keeping what is left empty - a car going by is one
+looped sample with its rate, volume and pan changed every few
+milliseconds. `PLAY MODSAMPLE STOP [ch]` stops one channel, or all four;
+with no module playing it does nothing, without an error. A sample is
+heard about a tenth of a second after the statement, the depth of the
+player's queue.
 
 ## Pins: `SETPIN` and `PIN`
 
@@ -2552,11 +2758,15 @@ them** — this is MMBasic's design, not an accident of ours:
   handler fires again at the next statement, because the key is still
   there.
 * `ON KEY code, handler` fires only on that character code, and
-  **consumes** it. It never reaches `INKEY$`, so a key reserved for a
-  hot-key handler cannot also turn up in the program's ordinary input.
+  **consumes** it. It never reaches `INKEY$` or `INPUT`, so a key
+  reserved for a hot-key handler cannot also turn up in the program's
+  ordinary input. A key typed before the `ON KEY` doesn't count: it is
+  an ordinary key, and `INKEY$` reads it as one.
 
 The specific form is checked first, so with both armed the reserved key
 goes to its own handler and everything else goes to the general one.
+The reserved key is noticed even when it is typed behind keys the
+program hasn't read yet.
 
 Two things to know before relying on it:
 
@@ -2641,28 +2851,32 @@ holds it, with everything the section above says about that.
 ## Asking the machine about itself: `MM.INFO` {#mm-info}
 
 ```basic
-PRINT MM.DEVICE$                  ' Fuzix
+PRINT MM.DEVICE$                  ' Fuzix   (PicoMitePC on a PC)
 PRINT MM.INFO(PLATFORM)           ' PC3   (or PC2)
 PRINT MM.INFO(VERSION)            ' same number as MM.VER
 ```
 
-**`MM.DEVICE$` is `"Fuzix"` — the firmware, and nothing else.** MMBasic
-answers with its build (`PicoMiteVGA`, `PicoMiteHDMIUSB`), and a
+**`MM.DEVICE$` is `"Fuzix"` on the board and `"PicoMitePC"` on a PC.**
+MMBasic answers with its build (`PicoMiteVGA`, `PicoMiteHDMIUSB`), and a
 program's whole use of it is to pick a path: `IF INSTR(MM.DEVICE$,
-"PicoMite")`, `IF INSTR(MM.DEVICE$, "VGA")`. Every one of those
-questions has the answer "no" here, and one word says so cleanly enough
-to test with a plain comparison. **Which machine** it is has moved to
-`MM.INFO(PLATFORM)`, which is where MMBasic keeps it too — `DEVICE` is
-the firmware, `PLATFORM` is the board.
+"PicoMite")`, `IF INSTR(MM.DEVICE$, "VGA")`. On the board every one of
+those questions has the answer "no", and one word says so cleanly
+enough to test with a plain comparison. A PC has the VGA and HDMI
+PicoMites' framebuffers — `2` and `T`, and the layers shown live — so
+there a test for `"PicoMite"` in the name finds it and that path runs;
+a test for `"VGA"` or `"HDMI"`, or a plain comparison with `"PicoMite"`
+(the LCD build's name), still answers no. **Which machine** it is has
+moved to `MM.INFO(PLATFORM)`, which is where MMBasic keeps it too —
+`DEVICE` is the firmware, `PLATFORM` is the board.
 
 `MM.INFO(...)` and `MM.INFO$(...)` are the same function, as in MMBasic:
 the sub-keyword decides the type, not the `$`.
 
 | sub-keyword | answer |
 |---|---|
-| `DEVICE` | `"Fuzix"` |
-| `PLATFORM` | `"PC3"` or `"PC2"` |
-| `VERSION` | as `MM.VER`: the PicoMite version the translator follows, 7.000055 for 7.00.00RC5 (the Fuzix release is in the boot banner) |
+| `DEVICE` | `"Fuzix"`, or `"PicoMitePC"` on a PC |
+| `PLATFORM` | `"PC3"` or `"PC2"`; `"RP2350PC"` on an Olimex RP2350pc; `"PC3"` on a PC |
+| `VERSION` | as `MM.VER`: the PicoMite version the translator follows, 8.000003 for V8.00.00b3 (the Fuzix release is in the boot banner) |
 | `PATH` | the directory the running program was started from, ending in `/` |
 | `CURRENT` | the program's own file name |
 | `DRIVE` | always `"A:"` — see below |
@@ -2675,14 +2889,26 @@ the sub-keyword decides the type, not the `$`.
 | `SYSTEM I2C` | `"I2C"`: the bus the clock and the QWIIC socket share |
 | `FONTHEIGHT`, `FONTWIDTH` | the current font's cell **times the current scale** |
 | `HPOS`, `VPOS` | the graphics text cursor |
+| `FCOLOUR`, `BCOLOUR` | `COLOUR`'s ink and paper (also spelt `FCOLOR`, `BCOLOR`) |
 | `ERRNO`, `ERRMSG` | as `MM.ERRNO` and `MM.ERRMSG$` |
 | `FLAGS` | all sixty-four scratch bits |
 | `FONT ADDRESS n`, `FLASH ADDRESS n` | as before; image slots 1 to 8, the PicoMite's three flash slots and its five RAM slots |
 | `LCDPANEL` | the mode, `"MODE1"` to `"MODE3"`, as a VGA or HDMI PicoMite names it; `""` with no display |
-| `PSRAM SIZE` | 8388608 on a PC3 (8 MB), 0 with no PSRAM |
+| `PSRAM SIZE` | 8388608 (8 MB) on a PC3 and on a PC, 0 with no PSRAM |
 | `HEAP` | the bytes arrays and strings have left, counted as the firmware's `FreeSpaceOnHeap` counts its own |
 | `DISK SIZE`, `FREE SPACE` | the current drive's size and its free bytes |
-| `WRITEBUFF` | on a PC, the address of the framebuffer `FRAMEBUFFER WRITE` chose — `N`, `F` or `L` — for `PEEK`, `POKE` and `MEMORY COPY`; a PC3 has no address to give and stops the program saying so |
+| `WRITEBUFF` | on a PC, the address of the framebuffer `FRAMEBUFFER WRITE` chose — `N`, `F`, `L`, `2` or `T` — for `PEEK`, `POKE` and `MEMORY COPY`; a PC3 has no address to give and stops the program saying so |
+| `FONT` | the current font's number, 1 to 16 |
+| `UPTIME` | seconds since the machine started, as a float |
+| `SDCARD` | `"Ready"`: the card is the root filesystem |
+| `USBDRIVE` | `"Not Configured"`: there is no USB drive |
+| `TELNET` | 0: there is no telnet console |
+| `BBC BUFFER [ch]` | how many more notes `PLAY BBC SOUND` channel `ch` (0 to 3) takes before it waits; with none given, the fewest of the four |
+| `IP ADDRESS` | the machine's address, `"0.0.0.0"` when it has not joined a network |
+| `MAX CONNECTIONS` | 8, the server's connections — see [the WEB family](#web-family) |
+| `THREAD` | the thread that runs it, 0 in the main program — see [Threads](#threads) |
+| `THREAD n` | thread `n`: 0 not running, 1 running or ready, 2 in a `PAUSE`, 3 paused, 4 waiting |
+| `THREAD LOCK k` | the thread that has lock `k` (0 the main program), -1 if it is free |
 
 **The bytes at `WRITEBUFF` are a PicoMite's.** In `MODE 2` a row is
 160 bytes, two pixels a byte, each pixel an RGB121 colour, the LEFT
@@ -2723,9 +2949,27 @@ namespace can become a variable now.
 
 ## `OPTION` {#option}
 
-Eight `OPTION` statements are translated, and they mean what they mean
+Nine `OPTION` statements are translated, and they mean what they mean
 in MMBasic: `BASE`, `DEFAULT`, `EXPLICIT`, `ANGLE`, `CONSOLE`, `ESCAPE`,
-`UDP`/`TCP SERVER PORT`, and `SYMBOLS OFF`.  `OPTION SYMBOLS OFF` is a
+`UDP`/`TCP SERVER PORT`, `PRINTSCREEN` and `SYMBOLS OFF`.
+
+**`OPTION PRINTSCREEN ON` makes the Print Screen key save the screen
+while the program runs**, and the program never sees the key. The file
+is `SCREEN_yyyymmdd_hhmmss.BMP` in the current directory, with `_1`,
+`_2`… when two land in the same second. After `OPTION PRINTSCREEN
+FORMAT PNG` it is a `.PNG`, and `FORMAT BMP` goes back. It is off until
+the program turns it on, and `OFF` turns it off again. A save that fails
+(a full card) stops nothing and leaves `MM.ERRNO` alone.
+
+The key is looked for every 5 ms while the option is on: after a
+statement, in `PAUSE`, and wherever `INKEY$` or `INPUT` reads. Keys
+typed around it stay in order for the program. A serial terminal can
+send it too, as the byte `&H9D`. On a PicoMite `FORMAT` is a saved
+option; here it lasts only the run, because a program has nowhere to
+keep it. PicoMite's other Print Screen key, `Ctrl-\`, is not one here:
+it stays the emergency break that stops a program (see "Escape routes").
+
+`OPTION SYMBOLS OFF` is a
 V7 interpreter's switch for its symbol table and means nothing to a
 translated program, so at the top of a program it is accepted and does
 nothing; anywhere else it is the interpreter's "Must be at the top of
@@ -2755,7 +2999,10 @@ translated program computes and prints exactly the same with or without
 them. Any other `OPTION`, including `OPTION COUNT` and `OPTION TAB`, is
 **refused by name, and fatally**: an `OPTION` changes how the rest of
 the program behaves, so quietly dropping the line would leave a program
-that translates and then answers differently.
+that translates and then answers differently. Two are special:
+`OPTION PICOMITE`, which Colour Maximite 2 programs carry, does nothing
+and says nothing, and `OPTION MILLISECONDS` is ignored with a warning
+that `TIME$` keeps whole seconds here.
 
 ## Pin names: `GP8` {#gp-names}
 
@@ -2781,14 +3028,14 @@ now neither.
 
 ## Timers and the deliberate divergence
 
-The 100 ms figure above is the one **deliberate divergence** from MMBasic, and
-it is in your favour. MMBasic counts milliseconds in an interrupt and
-fires when the count is *greater than* the period, so a `SETTICK 100`
-there actually runs at 101 ms and a 16 ms game timer at 17 ms — about
-6% slow. This keeps a microsecond deadline instead of a millisecond
-counter and fires at the period you asked for. Nothing else about the
-behaviour differs; if you are porting a program whose timing was tuned
-against a PicoMite, it will run very slightly faster here.
+`SETTICK` keeps to its period where MMBasic does not — a **deliberate
+divergence**, and it is in your favour. MMBasic counts milliseconds in
+an interrupt and fires when the count is *greater than* the period, so
+a `SETTICK 100` there actually runs at 101 ms and a 16 ms game timer at
+17 ms — about 6% slow. This keeps a microsecond deadline instead of a
+millisecond counter and fires at the period you asked for. Nothing else
+about the behaviour differs; if you are porting a program whose timing
+was tuned against a PicoMite, it will run very slightly faster here.
 
 **`PAUSE` gives the CPU up rather than spinning**, so a waiting program
 does not hold the machine against everything else on it. The fraction
@@ -2798,15 +3045,78 @@ that matters more than it sounds, because a program that arms a
 `SETTICK` usually has a main loop of little but `PAUSE`, and a handler
 in such a loop would otherwise never run at all.
 
-Every read and write is a call into the kernel — comparable to drawing
-one pixel, which is over a microsecond. That is ample for a switch or
-an LED and nowhere near enough to bit-bang a protocol; write that in C,
-or use the hardware that already exists for it.
+## Threads: `THREAD` {#threads}
+
+```basic
+SUB Heart
+  DO
+    INC beats
+    PAUSE 500                   ' the other threads run meanwhile
+  LOOP
+END SUB
+
+THREAD START 1, Heart
+DO
+  TEXT 0, 0, STR$(beats)
+LOOP UNTIL INKEY$ <> ""
+```
+
+On a PC a program can run parts of itself as threads, as MMBasic V8
+does on the Colour Maximite 2 and the PicoMite: `THREAD START n, sub
+[, argument ...]` runs a `SUB` beside the main program, and the threads
+take turns. The *MMBasic Threads User Manual* is the reference, and
+everything in it holds here, except as listed below: one thread runs
+at a time; the switch to another comes only between two statements, so
+a statement is never split; a thread's `PAUSE`, its `INPUT` and its
+`THREAD` waits let the others run; a thread has its own `LOCAL`s,
+loops, `ON ERROR` and `MM.ERRNO`, `DATA` pointer, colours, font, print
+position and `FRAMEBUFFER WRITE`; an interrupt runs in the thread that
+set it up. All of `THREAD` is there: `START` (with `SIZE`, `LOCALS`,
+`NEST` and `PRIORITY`), `EXIT`, `STOP`, `YIELD`, `PAUSE`, `RESUME`,
+`SLICE`, `PRIORITY`, `SIZE`, `LOCK`, `UNLOCK`, `HOLD`, `RELEASE`,
+`WAIT n`, `WAIT FLAG f` and `LIST`, and `MM.INFO(THREAD ...)`.
+
+On a PC3 itself threads are not there yet, and `THREAD START` says so:
+"Threads are not available on this machine yet".
+
+Where a translated program differs:
+
+* **Threads 1 to 16**, as on a Colour Maximite 2 (a PicoMite has 1 to
+  8).
+* **`LOCALS` and `NEST` change nothing**, though their ranges are
+  checked: a translated program's local variables, loops and calls
+  have no table of their own to size. `SIZE` is the least the thread's
+  stack may be, in K; it is 64K unless `SIZE` asks for more.
+* **No line numbers.** A translated program does not know them, so an
+  error names the thread instead — `Error in thread 3: Index out of
+  bounds` — and the list of where each thread was, which follows it,
+  and `THREAD LIST` say what each thread was doing without a line.
+* **Waits that hold every thread.** `PAUSE`, `INPUT` and `LINE INPUT`
+  (at the keyboard and on a serial port) and the `THREAD` waits let the
+  other threads run. The frame waits (`FRAMEBUFFER WAIT`, and
+  `FRAMEBUFFER COPY` with `B`), `PLAY` waiting for room, the `WEB`
+  commands and file transfers hold every thread until they end, as any
+  long statement does.
+* **The console has one cursor.** A thread's print position is its own
+  for drawing (`MM.INFO(HPOS)` and `VPOS`, `TEXT`, and `PRINT` on a
+  graphics screen), but two threads `PRINT`ing to the text console
+  share its cursor, as two threads share a PicoMite's serial console.
+* **A turn is about a millisecond.** A thread is asked whether its
+  turn is over every sixteen statements, so a turn can run a few
+  statements past its time.
+
+`ERASE`, `REDIM` and `CLEAR` are refused while a thread runs ("Not
+allowed while a thread is running"), and `RUN` and `CHAIN` in a thread
+("Not allowed in a thread"), as on the firmware. A program that starts
+no thread runs as fast as it did before threads existed.
 
 ## Practical notes
 
-* One `.bas` file per program, because `cc` compiles one file per
-  program. `Sub`s and `Function`s all live in that file.
+* One program per `.bas` file, because `cc` compiles one file per
+  program — but the file can bring others in before it is translated:
+  `#INCLUDE "file"` puts a `.inc` file's lines in its place, and
+  `LIBRARY LOAD`, as the first statement, adds a library's `SUB`s and
+  `FUNCTION`s (Appendix C).
 * The C file is a normal file — you can keep it, edit it, or hand it
   to `cc` on another day.
 * `mmbc` and `cc` each need a little room. On a machine with other
@@ -3008,6 +3318,59 @@ is simply memory that this program can read.
 The whole program is 15 KB of BASIC and compiles to about 63 KB of
 bytecode.
 
+## Serial ports: `OPEN "port:..." AS #n` {#serial}
+
+```basic
+OPEN "COM3:115200" AS #1              ' Windows
+OPEN "/dev/ttyUSB0:115200" AS #1      ' Linux (or "ttyUSB0:115200")
+PRINT #1, "hello"
+LINE INPUT #1, a$
+```
+
+On a PC a program talks to a serial port as a PicoMite talks to `COM1`,
+with the port named as the operating system names it: `COM3` on
+Windows, `/dev/ttyUSB0` or `/dev/ttyACM0` on Linux, where a name with no
+slash is looked for in `/dev`. On Linux the user needs to be in the
+`dialout` group to open one.
+
+`LIST SERIAL PORTS` shows what there is, each port by the name `OPEN`
+takes and what the system says it is:
+
+```
+COM11            USB-SERIAL CH340
+COM45            STMicroelectronics STLink Virtual COM Port
+```
+
+The rest of the spec is the PicoMite's:
+
+```
+OPEN "port:baud, buffer, interrupt, level [, EVEN | ODD] [, S2] [, 7BIT]" AS #n
+```
+
+The baud rate is 9600 if left out, the receive buffer 1024 bytes, and
+`interrupt` a `SUB` run while the bytes waiting are at least `level` (1
+if left out). `EVEN` or `ODD` set the parity, `S2` two stop bits and
+`7BIT` seven data bits; there is no flow control. As on a PicoMite:
+`LOC(#n)` is how many bytes are waiting, `EOF(#n)` is true when none
+are, `INPUT$(n, #n)` takes up to n of them without waiting, `LINE INPUT`
+and `INPUT` wait for a line feed, and `CLOSE` waits for what was
+written to go. `LOF(#n)` is 256, the PicoMite's transmit buffer, always
+empty here because what is written goes straight to the operating
+system.
+
+Differences: the interrupt has to be in a spec written as a string
+literal, because it is armed when the program is translated; `INV` is
+refused, as a PC's port cannot invert its signals, and so are `DE`, `OC`
+and `9BIT`; and on Linux the rate must be one the system has a name for
+(50 to 4000000 in the usual steps). Bytes beyond the buffer stay with
+the operating system rather than overwrite the oldest. `LIST SERIAL
+PORTS` says "No serial ports" when there are none.
+
+On the board a translated program cannot open a port this way yet:
+`OPEN` and `LIST SERIAL PORTS` stop with "Serial ports are not
+available on this machine". (The GP0/GP1 port is `/dev/tty2`, which BBC
+BASIC and the shell use.)
+
 ## Networking from BASIC: the WEB family {#web-family}
 
 The [Networking](#networking) chapter gets the machine onto a
@@ -3147,12 +3510,18 @@ and is read at *translate* time too, so translate in its directory.
     v$ = Json$(b(), "sys.sunrise")
     v$ = Json$(b(), "list[0].main.temp")
 
-The WebMite's own dotted-path walker, to the letter: intermediate
-names are case-sensitive and the final one is not, `[n]` selects the
-n-th child, numbers come back formatted as MMBasic formats them,
-`null` and a missing name are `""`, and asking for an object rather
-than a value is the one error. Structural validation happens first,
-so `Invalid JSON data` means the document, not the path.
+The PicoMite V8 walker: keys separated by `.`, each followed by any
+number of `[n]`, in any order, so a path may start with `[n]` (a
+document that is an array) or end with one (`list[0]` is that element).
+The key that ends the path is matched regardless of case and every
+other key exactly, one followed by `[n]` included. `[n]` is the n-th
+child, from 0, of an array or an object; numbers come back formatted as
+MMBasic formats them, and `null` and a missing name are `""`. Three
+things are errors: a document that does not parse (`Invalid JSON
+data`, checked first, so it means the document and not the path); a
+key over 63 characters, an index over 7, or a `[` with no `]` (`Invalid
+JSON path`); and asking for an object rather than a value (`Not an
+item`).
 
 ### The clock, a ping, and email
 
@@ -3166,6 +3535,8 @@ arguments: a float offset in hours (-12 to 14, half-hour zones
 included) applied to the clock, because MMBasic's clock is local
 time. An unanswered `WEB PING` is not an error — `ping` reports
 `recv 0` and carries on; only a name that will not resolve raises.
+`TIME$ = n`, with a number rather than a string, moves the clock by `n`
+seconds and keeps the date, as on a PicoMite.
 
 Email is SMTP written with the client statements, and the recipe
 that works in 2026 is Gmail with an App Password: turn on 2-Step
@@ -3498,6 +3869,13 @@ It is the editor from the firmware, with the same keys:
 | `F7` / `F8` | replace / replace again |
 | `F9` / `F10` | read a file in / write the selection out |
 | `F12` or `Ctrl-A` | beautify: re-indent and case the keywords |
+| `Print Screen` | save the screen as `SCREEN_yyyymmdd_hhmmss.BMP` in the current directory |
+
+**Print Screen saves the screen**, as it does in a PicoMite's editor,
+and says nothing either way. It is `saveimage -s` underneath. It works
+on the PC3's own keyboard, and from a serial terminal that can send the
+byte `&H9D`. A PC terminal has no such key, so pc3host's editor does
+not have it.
 
 **`F2` is "save and run", the way a compiled machine can be.** On a
 PicoMite `F2` handed the program straight back to the interpreter; here
@@ -3572,7 +3950,7 @@ since the beginning under its own name, `levee`, which still works:
 are likely to write on the machine. Levee's own default is 4 KB — it
 was written for 8-bit micros, where that was a fair share of the
 machine — and this port raises it, since a process here may have most
-of a 340 KB pool to itself.
+of a 336 KB pool to itself.
 
 Open something larger than the buffer and Levee says `[overflow]` on
 the status line and holds the file **read-only**: you can look and
@@ -3585,7 +3963,7 @@ line joins the following line onto it.
 
 \newpage
 
-# The FAT partition and the `fat` command
+# The FAT partition and the `fat` command {#fat}
 
 Partition 1 of the SD card is ordinary FAT, readable and writable by
 any PC — this is how files travel to Fuzix, because nothing else can
@@ -3730,8 +4108,6 @@ anything before `begin` and after `end`, and decode it on the PC.
 
 Whatever you use, the check at the end is the same: `sum` the file on
 both machines and compare. On the board, `sum FILE`.
-
-\newpage
 
 \newpage
 
@@ -4018,6 +4394,8 @@ console.
 ```
 # saveimage shot.bmp                     the whole screen
 # saveimage part.bmp 160 120 320 240     x y w h
+# saveimage -p shot                      as shot.png
+# saveimage -s                           Print Screen: SCREEN_yyyymmdd_hhmmss.BMP
 # loadimage shot.bmp                     at 0,0
 # loadimage tiger.bmp 0 0 0 64 0        x y mode ximage yimage
 # loadjpg photo.jpg                      at 0,0
@@ -4033,16 +4411,22 @@ The full argument lists, which are MMBasic's:
 
 | | |
 |---|---|
-| `saveimage` | `file.bmp [x y w h]` |
+| `saveimage` | `[-p] file.bmp [x y w h]` |
+| `saveimage -s` | `[-p] [dir]` |
 | `loadimage` | `file.bmp [x [y [mode [ximage [yimage]]]]]` |
 | `loadimage -s` | `file.bmp [xorigin [yorigin [width [height]]]]` |
 | `loadjpg` | `file.jpg [x [y [mode [ximage [yimage [scale]]]]]]` |
-| `loadpng` | `file.png [x [y [transparent [cutoff]]]]` |
-| `loadpng -s` | `file.png [transparent [cutoff]]` |
+| `loadpng` | `file.png [x [y [transparent [cutoff [ximage [yimage]]]]]]` |
+| `loadpng -s` | `file.png [transparent [cutoff [xorigin [yorigin [width [height]]]]]]` |
 
 `ximage`/`yimage` are the offset **into the picture**, so a large image
-can be cropped rather than scaled. `saveimage` writes a 24-bit BMP of
-any rectangle. `loadimage` is MMBasic's own BMP decoder and reads
+can be cropped rather than scaled. `saveimage` writes any rectangle as
+a BMP with a palette and RLE compression (a 24-bit one only for a
+picture of more than 256 colours, which nothing here draws), or with
+`-p` as a PNG. `-s` is Print Screen's save: the whole screen, named
+`SCREEN_yyyymmdd_hhmmss.BMP` (`.PNG` with `-p`) in *dir* or the current
+directory, with `_1`, `_2`… rather than overwriting a name already
+there. `loadimage` is MMBasic's own BMP decoder and reads
 1/4/8/16/24/32-bit files, `BI_BITFIELDS` and RLE4/RLE8, dithering only
 when asked.
 
@@ -4055,9 +4439,9 @@ screen show through instead. `cutoff` is the alpha above which a pixel
 counts as opaque.
 
 `loadjpg` decodes a block at a time, so its memory does not grow with
-the picture. `loadpng` cannot work that way — PNG filters refer to the
-row above and the whole image must be inflated first — so it takes the
-big buffers from the PSRAM arena and costs the process pool nothing.
+the picture. `loadpng` does not work that way — it inflates the whole
+image first, because PNG filters refer to the row above — so it takes
+the big buffers from the PSRAM arena and costs the process pool nothing.
 
 The `-s` form of either loader needs no graphics mode at all: it writes
 the decoded sprite to standard output as two 16-bit sizes followed by
@@ -4065,10 +4449,11 @@ one colour index per byte. That is how `SPRITE LOADPNG` and `SPRITE
 LOADBMP` work, and it is also the way to convert artwork from the
 shell.
 
-`loadimage -s` takes a **window** rather than a position — `xorigin`,
-`yorigin`, `width`, `height`, all of the picture from that point by
-default — because that is what `SPRITE LOADBMP` takes, and cutting one
-tile out of a sheet is most of what it is for. A window that runs off
+`loadimage -s` and `loadpng -s` take a **window** rather than a
+position — `xorigin`, `yorigin`, `width`, `height`, all of the picture
+from that point by default — because that is what `SPRITE LOADBMP` and
+`SPRITE LOADPNG` take, and cutting one tile out of a sheet is most of
+what it is for. A window that runs off
 the picture is refused (`Coordinates`, the reference's own word) rather
 than quietly clipped.
 
@@ -4123,7 +4508,7 @@ Each of these has a chapter of its own; this is the summary.
 | | |
 |---|---|
 | `cc` | `[-o out] [-v] [-k] [-Ldir] file.c \| file.bas` |
-| `mmbc` | `source.bas [-o out.c] [--report] [--strict] [--fcc]` |
+| `mmbc` | `source.bas [-o out.c] [--report] [--strict] [--fcc] [--gcc]` |
 | `bcdump` | `file.bc` |
 
 `cc prog.bas` is the whole build in one command: it runs `mmbc` first
@@ -4315,8 +4700,8 @@ assembler. The games in `/usr/games` are listed under
 installed, because Zork I is free to give away and comes with it; the
 players for the other Z-machine versions, and for Quill, Level 9,
 Taylormade and AdvSys games, are not, because the games they play are
-not. There is no network, so
-`ssh` cannot do anything useful. `man` is present and so are its
+not. `ssh` is a small shell, not a remote login client; what the
+network does offer is in [Networking](#networking). `man` is present and so are its
 pages, in `/usr/man/man1`.
 
 
@@ -4346,12 +4731,11 @@ Key devices:
 | `/dev/tty1` | The console (HDMI + USB keyboard + serial mirror) |
 | `/dev/tty2` | The GP0/GP1 serial port                          |
 | `/dev/hda1`–`hda15` | SD card partitions (root is `hda2`)      |
-| `/dev/hdb`  | The PSRAM disc, used for swap                    |
 | `/dev/rtc`  | The DS3231 clock (`setdate` reads and sets it)   |
 | `/dev/sys`  | Platform control (graphics, sound, ADVAL ioctls) |
 
 `/etc/rc` runs at boot: filesystem check, clock from the DS3231,
-keyboard layout. Edit it with any of the editors below.
+keyboard layout. Edit it with any of the editors above.
 
 There is no swap device to enable. The PSRAM is not a block device
 any more: the kernel takes an allocation the size of the process
@@ -4453,7 +4837,7 @@ places, so it is worth knowing where before a script surprises you:
 | GP40       | Analogue input (reserved; not read by ADVAL)         |
 | GP41–GP44  | Analogue inputs — `ADVAL(1)`–`ADVAL(4)`              |
 | GP45/GP46  | Analogue-capable, free                               |
-| GP23/24/25/29 | CYW43 wireless (PC3; unused by Fuzix)             |
+| GP23/24/25/29 | CYW43 Wi-Fi: REG_ON / DATA / CS / CLK (PC3 only; see [Networking](#networking)) |
 | GP47       | PSRAM chip select                                    |
 
 All spare header pins remain ordinary 3.3 V GPIO. Do not apply 5 V
@@ -4486,8 +4870,8 @@ doing.
 Coverage grows with each release, and it will never be complete.
 MMBasic is a large language whose statements reach deep into one
 particular firmware, and a translator that emits portable C cannot
-follow all of it. Anything not listed here is reported by name, with
-its line number, and the translation continues - so you find out at
+follow all of it. Anything not listed here is reported, with its line
+number, and the translation continues - so you find out at
 translate time, not at run time.  (The errors of the language itself -
 a label that is not there, a name too long, a `FUNCTION` used as a
 command - are the other way round: they happen when the line runs, as
@@ -4511,34 +4895,45 @@ they do on a PicoMite.)
 | `FRAMEBUFFER` | `FUNCTION` | `GOSUB` | `GOTO` |
 | `GUI` | `I2C` | `I2C2` | `IF` |
 | `INC` | `INPUT` | `KILL` | `LET` |
-| `LIBRARY` | `LINE` | `LMID` | `LOAD` |
-| `LOCAL` | `LONGSTRING` | `LOOP` | `MAP` |
-| `MATH` | `MEMORY` | `MKDIR` | `MODE` |
-| `NEXT` | `ON` | `ONEWIRE` | `OPEN` |
-| `OPTION` | `PAUSE` | `PIN` | `PIXEL` |
-| `PLAY` | `POKE` | `POLYGON` | `PORT` |
-| `PRINT` | `PULSE` | `PWM` | `RANDOMIZE` |
-| `RBOX` | `READ` | `REDIM` | `RENAME` |
-| `RESOLUTION` | `RESTORE` | `RETURN` | `RMDIR` |
-| `RTC` | `SAVE` | `SEEK` | `SELECT` |
-| `SERVO` | `SETPIN` | `SETTICK` | `SORT` |
-| `SPI` | `SPRITE` | `STATIC` | `STRUCT` |
-| `SUB` | `SYSTEM` | `TEMPR` | `TEXT` |
-| `TILEMAP` | `TIME$` | `TIMER` | `TRIANGLE` |
-| `TYPE` | `WATCHDOG` | `WEB` | `WEND` |
-| `WHILE` | `WS2812` |  |  |
+| `LIBRARY` | `LINE` | `LIST` | `LMID` |
+| `LOAD` | `LOCAL` | `LONGSTRING` | `LOOP` |
+| `MAP` | `MATH` | `MEMORY` | `MKDIR` |
+| `MODE` | `NEXT` | `ON` | `ONEWIRE` |
+| `OPEN` | `OPTION` | `PAUSE` | `PIN` |
+| `PIXEL` | `PLAY` | `POKE` | `POLYGON` |
+| `PORT` | `PRINT` | `PULSE` | `PWM` |
+| `RANDOMIZE` | `RBOX` | `READ` | `REDIM` |
+| `RENAME` | `RESOLUTION` | `RESTORE` | `RETURN` |
+| `RMDIR` | `RTC` | `SAVE` | `SEEK` |
+| `SELECT` | `SERVO` | `SETPIN` | `SETTICK` |
+| `SORT` | `SPI` | `SPRITE` | `STATIC` |
+| `STRUCT` | `SUB` | `SYSTEM` | `TEMPR` |
+| `TEXT` | `THREAD` | `TILEMAP` | `TIME$` |
+| `TIMER` | `TRIANGLE` | `TYPE` | `WATCHDOG` |
+| `WEB` | `WEND` | `WHILE` | `WS2812` |
 
-Assignment needs no keyword (`LET` is accepted). Statement separators,
-line numbers and labels, `REM` and `'` comments all work as expected.
-So do `/* ... */` blocks, by the PicoMite manual's rule: `/*` and `*/`
-must be the first thing on their lines (a line number may come first),
-with a space or the end of the line after them, and cannot be used
+Assignment needs no keyword (`LET` is accepted), and a variable may
+have a command's name, as in `font = 3`, when `=` follows it.
+`RESTORE` takes a label, a line number, or an expression giving
+either: a string names a label and a number a line. Statement
+separators, line numbers and labels, `REM` and `'` comments all work as
+expected. So do `/* ... */` blocks, by the PicoMite manual's rule: `/*`
+and `*/` must be the first thing on their lines (a line number may come
+first), with a space or the end of the line after them, and cannot be used
 inside a `SUB` or `FUNCTION`. Anything after `*/` on its line is comment
 too. A `/*` or `*/` that breaks the rule stops the translation with a
 message naming the line. Lines starting with `#` are taken as CMM2 RUN's loader takes
 them: `#COMMENT START` to `#COMMENT END` is comment, `MMDEBUG`
-statements are dropped under the default `#MMDEBUG OFF`, and `#DEFINE`,
-`#INCLUDE` and `#MMDEBUG ON` are refused by name.
+statements are dropped under the default `#MMDEBUG OFF`, and
+`#MMDEBUG ON` is refused by name. `#INCLUDE "file"` puts the file's
+lines in its place: `.inc` is added to a name with no extension, the
+name must end in `.inc`, a name not starting at the root is beside the
+program, and an included file cannot include another.
+`#DEFINE "from", "to"` changes every later line, an included file's
+too: `from` as a whole word in any case, outside quotes and comments,
+becomes `to` in capitals, the latest `#DEFINE` first, up to 16 of them
+of up to 31 characters each. Their arguments are written as quoted
+strings here.
 
 `LIBRARY LOAD` is taken as the program's first statement — comments,
 blank lines and `OPTION`s may come before it — which is how PicoMite
@@ -4567,36 +4962,37 @@ there.
 |   |   |   |   |
 |---|---|---|---|
 | `ABS` | `ACOS` | `ASC` | `ASIN` |
-| `ATAN2` | `ATN` | `BIN$` | `BIN2STR$` |
-| `BIT` | `BOUND` | `BYTE` | `CHOICE` |
-| `CHR$` | `CINT` | `COS` | `CWD$` |
-| `DATE$` | `DATETIME$` | `DAY$` | `DEG` |
-| `DIR$` | `DISTANCE` | `DRAW3D` | `EOF` |
-| `EPOCH` | `EXP` | `FIELD$` | `FIX` |
-| `FLAG` | `FORMAT$` | `HEX$` | `INKEY$` |
-| `INPUT$` | `INSTR` | `INT` | `JSON$` |
-| `KEYDOWN` | `LCASE$` | `LCOMPARE` | `LEFT$` |
-| `LEN` | `LGETBYTE` | `LGETSTR$` | `LINPUT` |
-| `LINSTR` | `LLEN` | `LOC` | `LOF` |
-| `LOG` | `LTRIM$` | `MAP` | `MATH` |
-| `MAX` | `MID$` | `MIN` | `MM.ADDRESS$` |
-| `MM.CMDLINE$` | `MM.DEVICE$` | `MM.ERRMSG$` | `MM.ERRNO` |
-| `MM.FONTHEIGHT` | `MM.FONTWIDTH` | `MM.HPOS` | `MM.HRES` |
-| `MM.I2C` | `MM.INFO` | `MM.INFO$` | `MM.MESSAGE$` |
-| `MM.ONEWIRE` | `MM.SPISPEED` | `MM.VER` | `MM.VPOS` |
-| `MM.VRES` | `OCT$` | `PEEK` | `PI` |
-| `PIN` | `PIXEL` | `PORT` | `POS` |
-| `PULSIN` | `RAD` | `RGB` | `RIGHT$` |
-| `RND` | `RTRIM$` | `SGN` | `SIN` |
-| `SPACE$` | `SPI` | `SPRITE` | `SQR` |
-| `STR$` | `STR2BIN` | `STRING$` | `STRUCT` |
-| `TAB` | `TAN` | `TEMPR` | `TILEMAP` |
-| `TIME$` | `TIMER` | `TRIM$` | `UCASE$` |
-| `VAL` |  |  |  |
+| `ATAN2` | `ATN` | `BASE$` | `BIN$` |
+| `BIN2STR$` | `BIT` | `BOUND` | `BYTE` |
+| `CHOICE` | `CHR$` | `CINT` | `COS` |
+| `CWD$` | `DATE$` | `DATETIME$` | `DAY$` |
+| `DEG` | `DIR$` | `DISTANCE` | `DRAW3D` |
+| `EOF` | `EPOCH` | `EXP` | `FIELD$` |
+| `FIX` | `FLAG` | `FORMAT$` | `HEX$` |
+| `INKEY$` | `INPUT$` | `INSTR` | `INT` |
+| `JSON$` | `KEYDOWN` | `LCASE$` | `LCOMPARE` |
+| `LEFT$` | `LEN` | `LGETBYTE` | `LGETSTR$` |
+| `LINPUT` | `LINSTR` | `LLEN` | `LOC` |
+| `LOF` | `LOG` | `LTRIM$` | `MAP` |
+| `MATH` | `MAX` | `MID$` | `MIN` |
+| `MM.ADDRESS$` | `MM.CMDLINE$` | `MM.DEVICE$` | `MM.ERRMSG$` |
+| `MM.ERRNO` | `MM.FONTHEIGHT` | `MM.FONTWIDTH` | `MM.HPOS` |
+| `MM.HRES` | `MM.I2C` | `MM.INFO` | `MM.INFO$` |
+| `MM.MESSAGE$` | `MM.ONEWIRE` | `MM.SPISPEED` | `MM.VER` |
+| `MM.VPOS` | `MM.VRES` | `OCT$` | `PEEK` |
+| `PI` | `PIN` | `PIXEL` | `PORT` |
+| `POS` | `PULSIN` | `RAD` | `RGB` |
+| `RIGHT$` | `RND` | `RTRIM$` | `SGN` |
+| `SIN` | `SPACE$` | `SPI` | `SPRITE` |
+| `SQR` | `STR$` | `STR2BIN` | `STRING$` |
+| `STRUCT` | `TAB` | `TAN` | `TEMPR` |
+| `TILEMAP` | `TIME$` | `TIMER` | `TRIM$` |
+| `UCASE$` | `VAL` |  |  |
 
 ## MATH() sub-functions
 
-Scalar: `ATAN3`, `COSH`, `LOG10`, `SINH`, `TANH`
+Scalar: `ATAN3`, `COSH`, `LOG10`, `SINH`, `TANH`, and `RAND`, which takes
+no argument and draws from the generator `MATH RANDOMIZE` seeds
 
 Whole-array (one number out of an array): `MAX`, `MEAN`, `MEDIAN`, `MIN`, `SD`, `SUM`
 
@@ -4677,7 +5073,7 @@ a side-by-side will differ here and nowhere else.
 ## MATH sub-commands
 
 `MATH` is also a statement, and that is a different and much longer list
-in the interpreter. Thirty-two of it are translated. The element-by-
+in the interpreter. Thirty-three of it are translated. The element-by-
 element ones are what most programs use it for:
 
 | | |
@@ -4692,14 +5088,20 @@ element ones are what most programs use it for:
 | `MATH INSERT a(), i, , k, b()` | copy `b()` back into that line |
 | `MATH C_ADD a(), b(), c()` | `c() = a() + b()`, element by element |
 | `MATH WINDOW a(), lo, hi, b() [, min, max]` | rescale `a()` onto `lo`..`hi` |
+| `MATH CLAMP a(), lo, hi, b()` | every element of `a()` limited to `lo`..`hi`; any mix of integer and float arrays |
 
 `C_SUB`, `C_MUL`, `C_MULT`, `C_DIV`, `C_AND`, `C_OR` and `C_XOR` are the
 same shape as `C_ADD` — the `C_` is for component, not complex — and all
 eight need the three arrays to be the same type and the same length.
 
 `SET`, `ADD`, `SLICE` and `INSERT` take integer, float or string arrays;
-`SCALE` and `POWER` are numeric only, as they are there, and `SHIFT` is
-integers only. `ARRAY` is accepted as a spelling of `MATH` for `SET`,
+`SCALE`, `POWER` and `CLAMP` are numeric only, as they are there, and
+`SHIFT` is integers only. `ADD`, `SCALE` and `CLAMP` may also go from a
+float array into an integer one or the other way, as MMBasic allows; a
+float landing in an integer array is rounded, as everywhere else.
+`CLAMP` with `lo` above `hi` is "Low limit above high limit".
+
+`ARRAY` is accepted as a spelling of `MATH` for `SET`,
 `ADD`, `SLICE` and `INSERT`, and `ARRAY SLICE` and `ARRAY INSERT` are
 the spellings the manual uses — the interpreter runs both through the
 same two functions. **It is not a spelling of the rest**: `ARRAY SCALE`
@@ -4793,12 +5195,11 @@ on both sides. A length that does not match is
 `Size mismatch between slice and target array`, as in the interpreter.
 
 One difference to know about: MMBasic converts between integer and float
-arrays here, and this does not — both arrays must be the same type, the
-same rule `ARRAY ADD` already follows.
+arrays here, and this does not — both arrays must be the same type.
 
 The rest are not translated, and each says so by name rather than being
-mistaken for something else: of the statements, `AES128`, `CLAMP`,
-`FFT`, `INTERPOLATE`, `PID`, `SENSORFUSION` and `SINC`, and of the
+mistaken for something else: of the statements, `AES128`, `FFT`,
+`INTERPOLATE`, `PID`, `SENSORFUSION` and `SINC`, and of the
 functions `MATH(CHI`, `CHI_P`, `CORREL`, `INVERSE`, `PHASE` and `PID`.
 `COVERAGE-STATUS.md` beside the translator counts them member by
 member, from the interpreter's own tables.
@@ -4823,6 +5224,11 @@ to the dimensions MMBasic allows. `DIM`, `LOCAL`, `STATIC`, `CONST`,
 `OPTION BASE`, `SUB` and `FUNCTION` with by-reference arguments, and
 the usual control flow.
 
+`DIM`, `LOCAL` and `STATIC` also take the type before the names,
+`DIM AS INTEGER a, b` being `DIM INTEGER a, b`, and the name of a `TYPE`
+in the type's place makes each name a structure of it, with or without
+`AS`: `DIM AS pt a, b`, `DIM pt a, b`.
+
 **`DIM s$(n) LENGTH m` sets the SPACING of the elements**, not just a
 cap on each. The firmware places element `k` at `base + k * (m + 1)`,
 and a program is entitled to that: PETSCII Robots keeps its 128x64
@@ -4835,7 +5241,8 @@ for you; the one visible consequence is that such an array cannot be
 passed whole to a `SUB` or to `SORT`, because the runtime's array
 helpers step at the full string size. Index it instead, or leave the
 `LENGTH` off. On a *scalar* `LENGTH` is still only a cap, since a
-scalar's layout cannot differ.
+scalar's layout cannot differ. `m` may be a `CONST` or any constant
+expression.
 
 **Structures** (MMBasic's `TYPE ... END TYPE`, documented in full in
 the PicoMite structures manual) are translated with the firmware's
@@ -4845,8 +5252,9 @@ same number here and on a PicoMite. Members may be `INTEGER`, `INT`,
 member access works to the full nesting depth
 (`data(2).items(1).values(4)` included), structure variables, arrays,
 `LOCAL`s and by-reference parameters all work, whole structures
-assign with `=`, and `STRUCT COPY`, `STRUCT CLEAR` and `STRUCT SWAP`
-are in. `STRUCT(SIZEOF/OFFSET/TYPE)` fold to constants when the names
+assign with `=` (into and out of a nested member too, at the member's
+own TYPE, as the firmware has since V7), and `STRUCT COPY`,
+`STRUCT CLEAR` and `STRUCT SWAP` are in. `STRUCT(SIZEOF/OFFSET/TYPE)` fold to constants when the names
 are literal strings.
 
 Not translated (each says so rather than mistranslating):
@@ -4856,10 +5264,7 @@ parameters, initialisers on structure arrays, and a string member
 passed by reference to a routine that writes it, or that changes the
 member itself while it has it - under its own name, or through a
 structure parameter given the member's structure (one that does neither
-gets a copy, which is then exactly the member). Assigning a whole
-structure into or out of a *nested* member is refused deliberately:
-the interpreter copies the outer type's size there and overruns
-memory, and a clean error beats reproducing that.
+gets a copy, which is then exactly the member).
 
 ## Errors, and surviving them
 
@@ -5118,8 +5523,9 @@ correctly; if a transfer matters, check the CRC the device gives you.
 
 ## Not covered
 
-The editor, `RUN`, `LIST`, `EDIT` and the rest of the immediate-mode
-environment, which will never apply: a translated program is compiled
+The editor, `RUN`, `EDIT`, `LIST` (all but `LIST SERIAL PORTS`, which
+is this machine's own) and the rest of the immediate-mode environment,
+which will never apply: a translated program is compiled
 and run rather than typed at a prompt. (`mmbedit` provides the editing
 they existed for.) The remaining hardware statements are the subject
 of current work.
@@ -5127,10 +5533,12 @@ of current work.
 Of the graphics, `MODE`, `COLOUR`, `PIXEL` (including the array form),
 `LINE`, `CIRCLE`, `BOX`, `RBOX`, `TRIANGLE` (its drawing form —
 `SAVE`/`RESTORE` need the interpreter's blit buffers), `ARC`, `RGB()`,
-`FRAMEBUFFER` (including `LAYER` and `MERGE`), `PRINT @`, `TEXT`,
-`FONT`, `CLS [colour]` and `MAP` (statement and function) are done, and
-since v0.15 so are `BLIT` — including the flash slots it reads and
-writes — and the `SPRITE` family with its two-axis `SCROLL`. The
+`FRAMEBUFFER` (including `LAYER` and `MERGE` — and on a PC framebuffer
+`2`, `LAYER TOP`, the live layers, `WARPH`, `WARPV`, `AFFINE`, `SPAN`
+and `BLIT RESIZE`), `PRINT @`, `TEXT`, `FONT`, `CLS [colour]` and `MAP`
+(statement and function) are done, and since v0.15 so are `BLIT` —
+including the flash slots it reads and writes — and the `SPRITE` family
+with its two-axis `SCROLL`, and now `SPRITE(B)`. The
 picture loaders are all there: `SPRITE LOADARRAY`, `SPRITE LOADPNG`,
 and `SPRITE LOADBMP` with `BLIT LOAD`/`LOADBMP` and their window
 arguments, which cut one tile out of a sheet. `TEXT`
@@ -5200,12 +5608,18 @@ program ends however it ends. `OPTION VCC` is not supported, so `AIN`
 always scales by 3.3 V.
 
 Of the sound, `PLAY MP3`, `PLAY WAV`, `PLAY FLAC`, `PLAY VOLUME`,
-`PLAY STOP`, `PLAY SOUND`, `PLAY TONE`, `PLAY MODFILE` and
-`PLAY MODSAMPLE` are done — `MIDI`, `LOAD SOUND` and the user-defined
-`U` waveform are not. `PLAY VOLUME`'s two levels reach `SOUND` and
-`TONE` apart, and the file players as the louder. All of them take the completion
+`PLAY STOP`, `PLAY SOUND`, `PLAY TONE`, `PLAY MODFILE`, `PLAY MODSAMPLE`
+with `CHANGE` and `STOP`, and `PLAY BBC SOUND` and `PLAY BBC ENVELOPE`
+are done. `MIDI`, `LOAD SOUND`, the user-defined `U` waveform,
+`PLAY NEXT` and `PLAY PREVIOUS` are not, and `PLAY MP3`, `WAV` or `FLAC`
+given a directory does not play what is in it: the player fails in the
+background. `PLAY VOLUME`'s two levels reach `SOUND` and `TONE` apart,
+and the file players as the louder. All of them take the completion
 interrupt MMBasic allows on them, though `PLAY STOP` reports about a
 second late where MMBasic reports at once.
+
+`SQL` and `SQL(`, the PicoMitePC3's SQLite, are left out; such a line
+is reported as one the translator could not read.
 
 Of the statements that reach *into* something rather than replacing
 it, `MID$(s$,n,m) =`, `LMID(a(),start[,num]) =`, `BIT(v,n) =`,
@@ -5230,8 +5644,7 @@ filesystem, so it costs more than MMBasic's per-file version; channel
 
 In a graphics mode a program's `PRINT` now draws the characters into
 whatever is being drawn on, as MMBasic does, so text goes into the
-framebuffer with everything else. What is still missing is
-`OPTION CONSOLE`, to say whether a program's output should go to the
-screen, the serial port, or both.
+framebuffer with everything else, and `OPTION CONSOLE` says whether a
+program's output goes to the screen, the serial port, both or neither.
 
 \newpage

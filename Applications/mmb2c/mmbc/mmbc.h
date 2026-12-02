@@ -101,6 +101,7 @@ const char *varaddr(void);      /* PEEK(VARADDR v) */
 int gp_pin(const char *word, const struct sym *known);  /* "GP8" -> 8 */
 char *clabel(const char *name);
 int const_c_expr(const char *text);
+int const_int_value(const char *text, long long *val);
 int const_or_literal_expr(const char *text);
 char *upper(const char *s);
 char *lower(const char *s);
@@ -464,6 +465,7 @@ struct conv {
     int uses_array;             /* whole-array ops/REDIM/MATH(): mmb_array.h */
     int uses_lstring;           /* LONGSTRING: pulls in mmb_lstring.h */
     int uses_datetime;          /* DATE$/TIME$/EPOCH etc: mmb_datetime.h */
+    int uses_restore_expr;      /* RESTORE expr: the label table */
     int uses_data;              /* DATA/READ/RESTORE: mmb_data.h */
     int uses_misc;              /* GOSUB/BIT/FLAG/BIN2STR etc: mmb_misc.h */
     int uses_pulse;             /* PULSE: pulls in mmb_pulse.h */
@@ -496,7 +498,6 @@ struct conv {
     /* FRAMEBUFFER LAYER with a transparent colour: the colour is
        run-time state (the firmware's transparentlow/high), kept in an
        emitted global that MERGE reads when it names no colour */
-    int uses_fbt;
     /* set in the scan pass: any ON ERROR at all pulls in the __mm_e
        state, the routine prologues and mm_err_bind */
     int uses_onerror;
@@ -518,6 +519,12 @@ struct conv {
        statements before it, so the poll sites are emitted for the whole
        program or none of it */
     int uses_interrupts;
+    /* THREAD (mmb_thread.h): the poll sites, the serviced waits and
+       each THREAD START's entry, written after the routines - the
+       entry's name (__mm_thr_N) and the call it makes */
+    int uses_threads;
+    struct thrent { const char *name, *call; } *thr_entries;
+    int nthr_entries, cthr_entries;
     int uses_pwm;
     int uses_i2c;
     int uses_i2c0;

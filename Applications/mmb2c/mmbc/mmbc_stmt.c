@@ -33,6 +33,10 @@ static void do_spi(void);
 static void do_on_key(void);
 static const char *int_target(void);
 static void do_longstring(void);
+static void thread_solo(void);
+static void thread_limit(const char **has, const char **ms);
+static void do_thread(void);
+static void thread_start(void);
 static const char *gosub_key(void);
 static void do_gosub(void);
 static void emit_gosub(const char *canon, const char *disp);
@@ -234,6 +238,76 @@ static void push_block(const char *kind, const char *a, int ty)
 
 /* ---- the dispatcher ---- */
 
+/* A command's name as a variable's (PicoMite #149, 07baeff): at the start
+ * of a statement NAME = x is an assignment, so a program that used the
+ * name before the command existed still runs - flash = 1, line = 3.  (A
+ * suffixed NAME$, NAME% or NAME! was never a command here.)  Not where the
+ * name is also a keyword, operator or function, whose variable could not
+ * be read back, nor where NAME = is the command's own syntax; and not an
+ * array element - IF (x) = y is the command.  CMD_NAME_NOT_VAR in the
+ * Python. */
+static int cmd_name_var(const char *up)
+{
+    static const char *const not_var[] = {
+        "TIMER", "DATE$", "TIME$", "FOR", "ELSE", "GOTO", "GOSUB", "WHILE",
+        "FLAGS", "CASE", "REM", "RUN", "DATA"
+    };
+    size_t k;
+
+    for (k = 0; k < sizeof(not_var) / sizeof(not_var[0]); k++)
+        if (strcmp(up, not_var[k]) == 0)
+            return 0;
+    return 1;
+}
+
+/* An integer array for FRAMEBUFFER WARPH, WARPV, AFFINE and SPAN, as
+ * "first element, count" - or "NULL, -1" for an array that is not
+ * integer and "NULL, -2" for one of more dimensions, which the runtime
+ * refuses in parseintegerarray's words when the line runs.  warp_array
+ * in the Python. */
+static const char *warp_array(void)
+{
+    struct sym *s;
+    struct flat f;
+
+    if (!is_array_arg())
+        cv_late("Invalid syntax");
+    s = arrayref(1);
+    if (s->ty != TY_I)
+        return "NULL, -1";
+    if (!(s->is_param || s->dynamic) && s->ndims != 1)
+        return "NULL, -2";
+    f = array_flat(s);
+    return sfmt("%s, %s", f.ptr, f.cnt);
+}
+
+/* The optional arguments after the arrays, any of which may be left
+ * empty (getcsargs' *argv[i] test): up to max of them, the one at arr
+ * (-1 for none) an array.  v[] gets each as a C integer, "0" for one
+ * left out, *av the array as warp_array gives it ("NULL, 0" without);
+ * the result has bit k set for each that was given.  warp_opts in the
+ * Python. */
+static int warp_opts(int max, int arr, const char **v, const char **av)
+{
+    int k, has = 0;
+
+    for (k = 0; k < max; k++)
+        v[k] = "0";
+    *av = "NULL, 0";
+    for (k = 0; k < max && accept_op(","); k++) {
+        if (is_op(",", 0) || stmt_end())
+            continue;
+        has |= 1 << k;
+        if (k == arr)
+            *av = warp_array();
+        else
+            v[k] = as_int(expr());
+    }
+    if (!stmt_end())
+        cv_late("Invalid syntax");
+    return has;
+}
+
 void statement_inner(void)
 {
     struct tok *t = peek(0);
@@ -255,6 +329,13 @@ void statement_inner(void)
     if (is_op("/", 0) && is_op("*", 1)
         && (peek(2) == NULL || is_op(":", 2) || is_kw("ELSE", 2))) {
         cv.i += 2;
+        return;
+    }
+
+    /* flash = 1: a variable with a command's name (cmd_name_var) */
+    if (t->kind == T_ID && fwcommand_in(up) && cmd_name_var(up)
+        && is_op("=", 1)) {
+        do_assign();
         return;
     }
 
@@ -447,6 +528,14 @@ void statement_inner(void)
         do_fileword(up);
         return;
     }
+    if (strcmp(up, "LIST") == 0 && is_kw("SERIAL", 1) && is_kw("PORTS", 2)) {
+        /* LIST SERIAL PORTS (ours, Peter 26 Nov 2026): the ports this
+           machine has, by the names OPEN takes - the other LISTs are the
+           interpreter's and not translated */
+        cv.i += 3;
+        emit("mm_list_serial();");
+        return;
+    }
     if (strcmp(up, "RENAME") == 0 || strcmp(up, "COPY") == 0) {
         struct val a, b;
         cv.i++;
@@ -508,11 +597,13 @@ void statement_inner(void)
     }
     if (strcmp(up, "ERASE") == 0) {
         cv.i++;
+        thread_solo();
         do_erase();
         return;
     }
     if (strcmp(up, "REDIM") == 0) {
         cv.i++;
+        thread_solo();
         do_redim();
         return;
     }
@@ -646,6 +737,7 @@ void statement_inner(void)
     }
     if (strcmp(up, "CLEAR") == 0) {
         cv.i++;
+        thread_solo();
         cv_warn("CLEAR zeroes every global; static storage cannot be "
                 "handed back the way the interpreter does");
         emit("__mmb_clear();");
@@ -689,8 +781,9 @@ void statement_inner(void)
     }
     if (strcmp(up, "MODE") == 0) {
         /* MODE 1  640x480, one bit    MODE 2  320x240, 16 colours
-           The PicoMite VGA numbering, which is also the first two
-           HDMI modes; the runtime maps it onto the kernel's own. */
+           MODE 3  640x480, 16 colours, a PC's only
+           The PicoMite VGA and HDMI numbering; the runtime maps it
+           onto the kernel's own. */
         struct val n;
         cv.i++;
         n = expr();
@@ -698,79 +791,86 @@ void statement_inner(void)
         return;
     }
     if (strcmp(up, "FRAMEBUFFER") == 0) {
-        /* FRAMEBUFFER CREATE | LAYER | CLOSE [F|L] | WRITE N|F|L |
-                       COPY s, d [, B] | MERGE [c] | WAIT
+        /* FRAMEBUFFER CREATE [2] | LAYER [TOP] [c] | CLOSE [F|L|2|T] |
+                       WRITE N|F|L|2|T | COPY s, d [, B] |
+                       MERGE [c] [, B] | WAIT | WARPH | WARPV | AFFINE | SPAN
 
-           MMBasic's Draw.c cmd_framebuffer.  Two off-screen buffers: F,
-           and the LAYER, which is another framebuffer in every respect
-           except that MERGE puts it OVER F on the way to the screen,
-           skipping a transparent colour.
+           MMBasic's cmd_framebuffer, the VGA and HDMI PicoMite's.  Its
+           off-screen buffers: F and 2, and the layers L and T, which
+           that firmware's scanout shows over the screen, T over L, each
+           skipping its own transparent colour.  On the board L is an
+           off-screen buffer and the screen shows nothing but N (its SRAM
+           has no room for a scanout layer, PC3-LAYER-MERGE.md), and 2
+           and T are refused; pc3host has all four and shows L and T as
+           the firmware does (display.h).
 
-           That is MMBasic's TFT model rather than its VGA/HDMI one,
-           where the layer is composited at scanout instead.  The choice
-           is argued in PC3-LAYER-MERGE.md and comes down to SRAM: a
-           scanout-time layer must live where core1 can DMA it, which is
-           40K off every process forever.  A program written for a
-           PicoMite driving an ILI9341 runs unchanged.
+           MERGE puts 2 over F, as the firmware does - or, with no 2,
+           the layer over F: MMBasic's TFT model, a PicoMite driving an
+           ILI9341, which every PC3 program before 2 used.
 
            A mode change discards the buffers, both here and in the
            kernel, so CREATE belongs after MODE - which is also where
            MMBasic wants it, setmode() closing every buffer. */
         cv.i++;
         if (accept_kw("CREATE")) {
-            emit("mm_fb_create(1);");
+            /* CREATE 2: the 2 is a number to the lexer */
+            struct tok *t = peek(0);
+
+            if (t != NULL && t->kind == T_NUM && strcmp(t->text, "2") == 0
+                && strcmp(t->up, "I") == 0) {
+                cv.i++;
+                emit("mm_fb_create(3);");
+            } else
+                emit("mm_fb_create(1);");
             return;
         }
         if (accept_kw("LAYER")) {
-            /* FRAMEBUFFER LAYER [transparent] - the optional colour
-               (0-15, default 0) is the transparent index a MERGE uses
-               when it names none.  The firmware keeps it in
-               transparentlow/high (V5.08.00 Draw.c:7375-7381), so it
-               is run-time state and lives in an emitted global, not
-               in the translator. */
-            if (!stmt_end()) {
-                cv.uses_fbt = 1;
-                emit(sfmt("__mm_fbt = (int)(%s);", as_int(expr())));
-            }
-            emit("mm_fb_create(2);");
+            /* FRAMEBUFFER LAYER [TOP] [transparent] - the optional
+               colour (0-15, default 0) is the layer's transparent
+               index, which the runtime keeps: the live layer is drawn
+               through it, and a MERGE of the layer that names none uses
+               it (transparentlow/high in the firmware). */
+            int which = accept_kw("TOP") ? 4 : 2;
+            const char *c = "0";
+
+            if (!stmt_end())
+                c = as_int(expr());
+            emit(sfmt("mm_fb_layer(%d, %s);", which, c));
             return;
         }
         if (accept_kw("CLOSE")) {
-            /* CLOSE L closes the layer, CLOSE or CLOSE F the other */
-            int which = accept_kw("L") ? 2 : 1;
+            /* CLOSE F, L, 2 or T closes that one; a bare CLOSE (or one
+               naming N) closes them all, as closeframebuffer('A') does */
+            const char *which = "0";
 
-            if (which == 1)
-                accept_kw("F");
-            emit(sfmt("mm_fb_close(%d);", which));
+            if (!stmt_end())
+                which = fb_buf();
+            emit(sfmt("mm_fb_close(%s);", which));
             return;
         }
         if (accept_kw("MERGE")) {
-            /* FRAMEBUFFER MERGE [colour] - the transparent index, 0 to
-               15, defaulting to 0 as MMBasic's does. */
-            /* FRAMEBUFFER MERGE [colour] [, B] - the transparent
-               index, 0 to 15, defaulting to 0 as MMBasic's does.
-
-               MMBasic's second argument asks for the merge to run on
-               the OTHER CORE so BASIC carries on (FrameBuffer.c:1071
-               pushes it down the multicore FIFO).  Accepted and not
-               acted on, and that is not a divergence: on a VGA display
-               the reference ignores it too - FrameBuffer.c:1084 sets
-               background = 0 for every DISPLAY_TYPE from VGA222 up,
-               which is this machine's class.  So the merge happens in
-               the syscall, exactly as it does there.  R and A name
-               modes this display has no equivalent for and are refused
-               rather than quietly taken as B. */
-            const char *c = cv.uses_fbt ? "__mm_fbt" : "0";
+            /* FRAMEBUFFER MERGE [colour] [, B] - the transparent index,
+               0 to 15: with a 2, 0 when left out, and B waits for the
+               frame as the firmware's does; with only the layer, the
+               layer's own index, and always at the top of the frame
+               (mm_fb_merge2).  R and A ask for the merge to run on the
+               other core, which the VGA and HDMI firmware does not do
+               either, and are refused rather than quietly taken as B. */
+            const char *c = "0";
+            int flags = 0;
 
             if (!stmt_end()) {
-                if (!is_op(",", 0))
+                if (!is_op(",", 0)) {
                     c = as_int(expr());
+                    flags |= 1;
+                }
                 if (accept_op(",")) {
                     if (!accept_kw("B"))
                         cv_err("FRAMEBUFFER MERGE takes only B here");
+                    flags |= 2;
                 }
             }
-            emit(sfmt("mm_fb_merge(%s);", c));
+            emit(sfmt("mm_fb_merge2(%s, %d);", c, flags));
             return;
         }
         if (accept_kw("WRITE")) {
@@ -795,8 +895,81 @@ void statement_inner(void)
             emit("mm_fb_wait();");
             return;
         }
+        if (is_kw("WARPH", 0) || is_kw("WARPV", 0)) {
+            /* FRAMEBUFFER WARPH from, to, xoff%() [, step] [, first]
+                         [, phase] [, edge] [, transparent] [, rows%()]
+               FRAMEBUFFER WARPV from, to, yoff%() [, step] [, first]
+                         [, phase] [, edge] [, transparent]
+
+               MMBasic V8's raster commands (the PicoMite's Warp.c):
+               each row (WARPH) or column (WARPV) of one buffer copied
+               to another, moved by its band's offset.  The arguments
+               are checked when the line runs, in MMBasic's order, so a
+               short or long list is a late "Invalid syntax" as
+               getcsargs' count is there. */
+            int vert = is_kw("WARPV", 0), has;
+            const char *s, *d, *a, *ra, *o[6];
+
+            cv.i++;
+            s = fb_buf();
+            if (!accept_op(","))
+                cv_late("Invalid syntax");
+            d = fb_buf();
+            if (!accept_op(","))
+                cv_late("Invalid syntax");
+            a = warp_array();
+            has = warp_opts(vert ? 5 : 6, vert ? -1 : 5, o, &ra);
+            emit(sfmt("mm_fb_warp(%d, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                      "%d, %d);", vert, s, d, a, ra, o[0], o[1], o[2], o[3],
+                      o[4], has, cv.opt_base));
+            return;
+        }
+        if (accept_kw("AFFINE")) {
+            /* FRAMEBUFFER AFFINE from, to, u%(), v%(), du%(), dv%()
+                         [, step] [, first] [, left] [, width] [, edge]
+                         [, transparent]
+               each row read from the source along a straight line */
+            const char *s, *d, *a[4], *ra, *o[6];
+            int k, has;
+
+            s = fb_buf();
+            if (!accept_op(","))
+                cv_late("Invalid syntax");
+            d = fb_buf();
+            for (k = 0; k < 4; k++) {
+                if (!accept_op(","))
+                    cv_late("Invalid syntax");
+                a[k] = warp_array();
+            }
+            has = warp_opts(6, -1, o, &ra);
+            emit(sfmt("mm_fb_affine(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                      "%s, %s, %d);", s, d, a[0], a[1], a[2], a[3], o[0],
+                      o[1], o[2], o[3], o[4], o[5], has));
+            return;
+        }
+        if (accept_kw("SPAN")) {
+            /* FRAMEBUFFER SPAN from, to, left%(), right%() [, step]
+                       [, first] [, fill] [, transparent] [, outside]
+               each row copied only between its band's two columns */
+            const char *s, *d, *a[2], *ra, *o[6];
+            int k, has;
+
+            s = fb_buf();
+            if (!accept_op(","))
+                cv_late("Invalid syntax");
+            d = fb_buf();
+            for (k = 0; k < 2; k++) {
+                if (!accept_op(","))
+                    cv_late("Invalid syntax");
+                a[k] = warp_array();
+            }
+            has = warp_opts(5, -1, o, &ra);
+            emit(sfmt("mm_fb_span(%s, %s, %s, %s, %s, %s, %s, %s, %s, %d);",
+                      s, d, a[0], a[1], o[0], o[1], o[2], o[3], o[4], has));
+            return;
+        }
         cv_err("only FRAMEBUFFER CREATE, LAYER, CLOSE, WRITE, COPY, "
-               "MERGE and WAIT are translated");
+               "MERGE, WAIT, WARPH, WARPV, AFFINE and SPAN are translated");
     }
     if ((strcmp(up, "LOAD") == 0 || strcmp(up, "SAVE") == 0)
         && is_kw("DATA", 1)) {
@@ -831,10 +1004,18 @@ void statement_inner(void)
             emit(sfmt("mm_save_data(%s, %s, %s);", f.code, a, n));
         return;
     }
-    if (strcmp(up, "SYSTEM") == 0 || load_prog(up) != NULL
-        || (strcmp(up, "SAVE") == 0 && is_kw("IMAGE", 1))) {
+    /* SAVE COMPRESSED IMAGE is SAVE IMAGE (PicoMite 2abbb53: one command
+       there since SAVE IMAGE compresses when it can) */
+    int save_cimg = strcmp(up, "SAVE") == 0 && is_kw("COMPRESSED", 1)
+                    && is_kw("IMAGE", 2);
+    /* SAVE PNG is saveimage -p (PicoMite ec6fd02: SAVE IMAGE's
+       arguments, written as an 8-bit RGB PNG) */
+    int save_png = strcmp(up, "SAVE") == 0 && is_kw("PNG", 1);
+    if (strcmp(up, "SYSTEM") == 0 || load_prog(up) != NULL || save_cimg
+        || save_png || (strcmp(up, "SAVE") == 0 && is_kw("IMAGE", 1))) {
         /* SYSTEM prog$ [, arg ...]        run a program and wait
            SAVE IMAGE f$ [, x, y, w, h]    both are programs
+           SAVE PNG   f$ [, x, y, w, h]
            LOAD IMAGE f$ [, x, y]
            LOAD BMP   f$ [, x, y]          the reference's own synonym
            LOAD JPG   f$ [, x, y [, mode [, xi, yi [, scale]]]]
@@ -861,15 +1042,24 @@ void statement_inner(void)
             /* BEFORE the tokens are consumed: load_prog looks ahead
                one token, and cv.i += 2 eats the very keyword it reads. */
             prog = (strcmp(up, "SAVE") == 0) ? "saveimage" : load_prog(up);
-            cv.i += 2;
+            cv.i += save_cimg ? 3 : 2;
         }
         emit("mm_run_begin();");
         if (prog != NULL)
             emit(sfmt("mm_run_arg(%s);", c_string_literal(prog)));
+        if (save_png)
+            emit(sfmt("mm_run_arg(%s);", c_string_literal("-p")));
         for (;;) {
             struct val v;
             if (!first && !accept_op(","))
                 break;
+            if (!first && (is_op(",", 0) || stmt_end())) {
+                /* a blank argument, as MMBasic lets any optional one
+                   be: the program gets an empty string, which the
+                   loaders read as "the default" */
+                emit(sfmt("mm_run_arg(%s);", c_string_literal("")));
+                continue;
+            }
             v = expr();
             if (v.ty == TY_S)
                 emit(sfmt("mm_run_arg(%s);", v.code));
@@ -898,27 +1088,34 @@ void statement_inner(void)
             return;
         }
         if (is_kw("LOADPNG", 1)) {
-            /* SPRITE LOADPNG [#]n, f$ [, transparent [, cutoff]]
+            /* SPRITE LOADPNG [#]n, f$ [, transparent [, cutoff
+                   [, x [, y [, w [, h]]]]]]
 
                The decoding is /usr/bin/loadpng's, in another process,
                and the sprite comes back down a pipe - see mms_loadpng.
                transparent carries MMBasic's sign trick (-n = substitute
                n for opaque black) and is passed through untouched;
                cutoff defaults to 30 here, not LOAD PNG's 20, as in the
-               reference. */
-            const char *n, *f, *t = "0LL", *c = "30LL";
+               reference.  x, y, w and h are the part of the image to
+               load (PicoMite 4d91e6c), as SPRITE LOADBMP's; any may be
+               left blank. */
+            const char *n, *f;
+            const char *opt[6] = { "0LL", "30LL", "0LL", "0LL", "-1LL",
+                                   "-1LL" };
+            int k = 0;
 
             cv.i += 2;
             accept_op("#");
             n = as_int(expr());
             expect_op(",");
             f = as_str(expr());
-            if (accept_op(",")) {
-                t = as_int(expr());
-                if (accept_op(","))
-                    c = as_int(expr());
+            while (k < 6 && accept_op(",")) {
+                if (!is_op(",", 0) && !stmt_end())
+                    opt[k] = as_int(expr());
+                k++;
             }
-            emit(sfmt("mms_loadpng(%s, %s, %s, %s);", n, f, t, c));
+            emit(sfmt("mms_loadpng(%s, %s, %s, %s, %s, %s, %s, %s);", n, f,
+                      opt[0], opt[1], opt[2], opt[3], opt[4], opt[5]));
             return;
         }
         if (is_kw("LOADBMP", 1)) {
@@ -1256,10 +1453,14 @@ void statement_inner(void)
            BLIT LOAD / LOADBMP [#]n, f$ [, x [, y [, w [, h]]]]
                                                a BMP into a buffer
 
-           Not translated: RESIZE, and the LCD-only MERGE / RGB332-only
-           MEMORY332, which do not apply to these screen modes at all. */
+           BLIT RESIZE s, d, sx, sy, sw, sh, dx, dy, dw, dh [, t]
+                                               a rectangle of N/F/L/2/T
+                                               stretched onto another
+
+           Not translated: the LCD-only MERGE and RGB332-only MEMORY332,
+           which do not apply to these screen modes at all. */
         static const char *const noblit[] = {
-            "RESIZE", "MERGE", "MEMORY332", NULL
+            "MERGE", "MEMORY332", NULL
         };
         int bi;
 
@@ -1360,6 +1561,29 @@ void statement_inner(void)
                       is_flash ? "flash" : "fb", src, dst,
                       args[0], args[1], args[2], args[3], args[4],
                       args[5], blank));
+            return;
+        }
+        if (is_kw("RESIZE", 1)) {
+            /* the reference's cmd_blit RESIZE (Blit.c, V8.00.00b3): 19
+               or 21 arguments, the transparent colour -1 when left
+               out; the kernel does the pixels (mm_blit_resize) */
+            const char *src, *dst, *args[8];
+            const char *blank = "-1LL";
+            int ai;
+
+            cv.i += 2;
+            src = fb_buf();
+            expect_op(",");
+            dst = fb_buf();
+            for (ai = 0; ai < 8; ai++) {
+                expect_op(",");
+                args[ai] = as_int(expr());
+            }
+            if (accept_op(","))
+                blank = as_int(expr());
+            emit(sfmt("mm_blit_resize(%s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                      "%s, %s);", src, dst, args[0], args[1], args[2],
+                      args[3], args[4], args[5], args[6], args[7], blank));
             return;
         }
         for (bi = 0; noblit[bi]; bi++)
@@ -1615,20 +1839,55 @@ void statement_inner(void)
             return;
         }
         if (is_kw("MODSAMPLE", 1)) {
-            /* PLAY MODSAMPLE sample, channel [, volume] - a request
-               to the RUNNING player to mix a sample the file already
-               holds over the music. */
-            const char *sm, *ch;
-            const char *vol = "64LL";
+            /* PLAY MODSAMPLE sample, channel [, volume] [, rate]
+               [, pan] [, LOOP] - a request to the RUNNING player to
+               mix a sample the file already holds over the music;
+               CHANGE channel [, volume] [, rate] [, pan] and STOP
+               [channel], as V8.00.00b2's ModSampleCommand.  Any
+               argument after the channel may be left empty, and LOOP
+               may end the list after any of them. */
+            const char *sm = NULL, *ch;
+            const char *v[3] = { "64LL", "16000LL", "0LL" };
+            int change, has = 0, loop = 0, k = 0;
 
             cv.uses_playd = 1;
             cv.i += 2;
-            sm = as_int(expr());
-            expect_op(",");
+            if (is_kw("STOP", 0)) {
+                cv.i++;
+                ch = "0LL";
+                if (!stmt_end())
+                    ch = as_int(expr());
+                emit(sfmt("mmp_modstop(%s);", ch));
+                return;
+            }
+            change = is_kw("CHANGE", 0);
+            if (change) {
+                cv.i++;
+            } else {
+                sm = as_int(expr());
+                expect_op(",");
+            }
             ch = as_int(expr());
-            if (accept_op(","))
-                vol = as_int(expr());
-            emit(sfmt("mmp_modsample(%s, %s, %s);", sm, ch, vol));
+            while (accept_op(",")) {
+                if (!change && is_kw("LOOP", 0)) {
+                    cv.i++;
+                    loop = 1;
+                    break;
+                }
+                if (k == 3)
+                    cv_err("PLAY MODSAMPLE has too many arguments");
+                if (!(is_op(",", 0) || stmt_end())) {
+                    v[k] = as_int(expr());
+                    has |= 1 << k;
+                }
+                k++;
+            }
+            if (change)
+                emit(sfmt("mmp_modchange(%s, %s, %s, %s, %d);",
+                          ch, v[0], v[1], v[2], has));
+            else
+                emit(sfmt("mmp_modsample(%s, %s, %s, %s, %s, %d);",
+                          sm, ch, v[0], v[1], v[2], loop));
             return;
         }
         /* MP3, WAV and FLAC are the same statement with a different
@@ -2790,6 +3049,11 @@ void statement_inner(void)
         }
         return;
     }
+    if (strcmp(up, "THREAD") == 0) {
+        cv.i++;
+        do_thread();
+        return;
+    }
     if (strcmp(up, "PAUSE") == 0) {
         struct val v;
         cv.i++;
@@ -2869,12 +3133,22 @@ void statement_inner(void)
         v = expr();
         if (strcmp(up, "TIMER") == 0)
             emit(sfmt("mm_timer_set(%s);", as_flt(v)));
-        else if (v.ty != TY_S)
+        else if (strcmp(up, "TIME$") == 0 && v.ty != TY_S) {
+            /* TIME$ = n moves the time of day by n seconds and keeps the
+               date: cmd_time's numeric form, in PicoMite's manual since
+               4a506b0.  TIME$ = 0 syncs to an external pulse. */
+            cv.uses_datetime = 1;
+            emit(sfmt("mm_move_time(%s);", as_int(v)));
+        } else if (v.ty != TY_S)
             cv_err("%s = needs a string", up);
-        else
+        else {
+            /* the setters are in mmb_datetime.h too: a program that set
+               the clock and never read it did not compile */
+            cv.uses_datetime = 1;
             emit(sfmt("mm_set_%s(%s);",
                       strcmp(up, "DATE$") == 0 ? "date" : "time",
                       v.code));
+        }
         return;
     }
     if (strcmp(up, "LONGSTRING") == 0) {
@@ -4061,6 +4335,76 @@ static const char *setpin_pull(void)
 
    Returns NULL after cv_err, which does not return in the strict path
    but does in the lenient one. */
+/* int_handler's checks on a name given as text - a serial port's
+   interrupt, written inside its spec string */
+static const char *handler_named(const char *name)
+{
+    struct routine *r;
+    char *canon;
+    int ty;
+
+    canon = split_suffix(name, &ty);
+    r = routine_get(canon);
+    if (r == NULL) {
+        cv_err(sfmt("no SUB called '%s' to handle the interrupt", name));
+        return NULL;
+    }
+    if (r->is_func) {
+        cv_err(sfmt("'%s' is a FUNCTION; an interrupt handler must be "
+                    "a SUB", name));
+        return NULL;
+    }
+    if (r->nparams) {
+        cv_err(sfmt("interrupt handler '%s' must take no parameters",
+                    name));
+        return NULL;
+    }
+    return r->cname;
+}
+
+/* the interrupt a serial port's spec names, or NULL - mmb2c.py's
+   com_interrupt */
+static const char *com_interrupt(const char *spec)
+{
+    static const char *const opts[] = { "EVEN", "ODD", "INV", "DE", "OC",
+                                        "9BIT", "S2", "7BIT", NULL };
+    const char *f[32];
+    char *buf, *p, *e;
+    int nf = 0, r, o, k;
+
+    p = (char *)strchr(spec, ':');   /* only buf, a copy, is written */
+    if (p == NULL)
+        return NULL;
+    buf = sstr(p + 1);
+    p = buf;
+    for (;;) {
+        e = strchr(p, ',');
+        if (e)
+            *e = 0;
+        if (nf < 32)
+            f[nf++] = stripped(p);
+        if (!e)
+            break;
+        p = e + 1;
+    }
+    for (r = 0; r < 5; r++)
+        for (o = 0; opts[o]; o++) {
+            char *u;
+
+            if (!nf)
+                break;
+            u = sstr(f[nf - 1]);
+            for (k = 0; u[k]; k++)
+                if (u[k] >= 'a' && u[k] <= 'z')
+                    u[k] = (char)(u[k] - 32);
+            if (strcmp(u, opts[o]) == 0)
+                nf--;
+        }
+    if (nf >= 3 && f[2][0])
+        return f[2];
+    return NULL;
+}
+
 static const char *int_handler(void)
 {
     struct tok *t = nxt();
@@ -4216,6 +4560,268 @@ static void do_longstring(void)
     }
 
     cv_err("LONGSTRING %s is not supported", t->text);
+}
+
+/* -- THREAD (MMBasic V8's threads) ------------------------------------
+ *
+ * The runtime is mmb_thread.c and the program's half mmb_thread.h;
+ * PLAN-threads.md is the design.  A program that names THREAD gets the
+ * poll sites (where the threads take turns) and the serviced waits, as
+ * one that arms an interrupt does. */
+
+/* ERASE, REDIM and CLEAR: refused while a thread runs, which may hold
+   the address of the data in the middle of a statement. */
+static void thread_solo(void)
+{
+    if (cv.uses_threads)
+        emit("mm_thr_solo();");
+}
+
+/* THREAD LOCK's and THREAD WAIT's time limit: (given, ms). */
+static void thread_limit(const char **has, const char **ms)
+{
+    if (accept_op(",")) {
+        *has = "1";
+        *ms = as_flt(expr());
+        return;
+    }
+    *has = "0";
+    *ms = "0.0";
+}
+
+static void do_thread(void)
+{
+    static const struct { const char *kw, *fn; } bare[] = {
+        { "YIELD", "mm_thr_yield" }, { "EXIT", "mm_thr_exit" },
+        { "HOLD", "mm_thr_hold" },
+        { "RELEASE", "mm_thr_release" },
+        { "LIST", "mm_thr_list" },
+        { NULL, NULL }
+    };
+    static const struct { const char *kw, *fn; } one[] = {
+        { "STOP", "mm_thr_stop" }, { "PAUSE", "mm_thr_pause" },
+        { "RESUME", "mm_thr_resume" },
+        { "SLICE", "mm_thr_slice" },
+        { "UNLOCK", "mm_thr_unlock" },
+        { NULL, NULL }
+    };
+    const char *k, *has, *ms;
+    int j;
+
+    cv.uses_threads = 1;
+    cv.uses_interrupts = 1;
+    cv.uses_wait = 1;
+    if (accept_kw("START")) {
+        thread_start();
+        return;
+    }
+    for (j = 0; bare[j].kw != NULL; j++)
+        if (accept_kw(bare[j].kw)) {
+            emit(sfmt("%s();", bare[j].fn));
+            return;
+        }
+    for (j = 0; one[j].kw != NULL; j++)
+        if (accept_kw(one[j].kw)) {
+            emit(sfmt("%s(%s);", one[j].fn, as_int(expr())));
+            return;
+        }
+    if (accept_kw("PRIORITY")) {
+        const char *n, *pr;
+
+        n = as_int(expr());
+        expect_op(",");
+        pr = as_int(expr());
+        emit(sfmt("mm_thr_priority(%s, %s);", n, pr));
+        return;
+    }
+    if (accept_kw("SIZE")) {
+        /* THREAD SIZE kb [, locals [, nest]], any of them blank.  The
+           Python's list is unbounded and refused past three once it is
+           read; the fourth and on are evaluated here too, so an error
+           in one of them is still the one reported, and only not kept. */
+        const char *vals[3];
+        const char *v;
+        int nvals = 0, given = 0;
+
+        for (;;) {
+            if (is_op(",", 0) || stmt_end())
+                v = "-1LL";
+            else {
+                v = as_int(expr());
+                given = 1;
+            }
+            if (nvals < 3)
+                vals[nvals] = v;
+            nvals++;
+            if (!accept_op(","))
+                break;
+        }
+        if (!given || nvals > 3)
+            cv_err("syntax error");
+        while (nvals < 3)
+            vals[nvals++] = "-1LL";
+        emit(sfmt("mm_thr_size(%s, %s, %s);", vals[0], vals[1], vals[2]));
+        return;
+    }
+    if (accept_kw("LOCK")) {
+        k = as_int(expr());
+        thread_limit(&has, &ms);
+        emit(sfmt("mmth_lock(%s, %s, %s);", k, has, ms));
+        return;
+    }
+    if (accept_kw("WAIT")) {
+        const char *kind = "MM_THR_THREAD";
+
+        if (accept_kw("FLAG")) {
+            kind = "MM_THR_FLAG";
+            cv.uses_misc = 1;           /* FLAG()'s word */
+        }
+        k = as_int(expr());
+        thread_limit(&has, &ms);
+        emit(sfmt("(void)mmth_wait(%s, %s, %s, %s);", kind, k, has, ms));
+        return;
+    }
+    cv_err("syntax error");
+}
+
+/* THREAD START n [SIZE kb] [LOCALS m] [NEST d] [PRIORITY p],
+   sub [, argument ...].  The arguments are evaluated here and handed to
+   the runtime by value; the thread's entry, written after the routines,
+   takes them back and calls the SUB as a call statement would.  A global
+   array goes by reference, named in the entry itself. */
+static void thread_start(void)
+{
+    /* the Python's opt dict, by word: NULL is a word not given */
+    static const char *const optw[] = {
+        "SIZE", "LOCALS", "NEST", "PRIORITY", NULL
+    };
+    /* static, not on the stack: two lists are 2K or more, and this
+       cannot be re-entered - a THREAD START is a statement */
+    static struct arglist args, ent;
+    struct arg spare;
+    const char *opt[4];
+    const char *pre[MAXARGS];
+    const char *n, *w, *canon, *text, *name;
+    struct tok *t;
+    struct routine *r;
+    int nargs = 0, npre = 0, v = 0, sfx, k, o;
+
+    for (o = 0; o < 4; o++)
+        opt[o] = NULL;
+    n = as_int(expr());
+    while (!is_op(",", 0)) {
+        t = peek(0);
+        w = (t != NULL && t->kind == T_ID) ? t->up : NULL;
+        o = 4;
+        if (w != NULL)
+            for (o = 0; optw[o] != NULL; o++)
+                if (strcmp(w, optw[o]) == 0)
+                    break;
+        if (o == 4 || opt[o] != NULL)
+            cv_err("syntax error");
+        cv.i += 1;
+        opt[o] = as_int(expr());
+    }
+    expect_op(",");
+    t = nxt();
+    if (t->kind != T_ID)
+        cv_err("expected the name of a SUB");
+    canon = split_suffix(t->text, &sfx);
+    r = routine_get(canon);
+    if (r == NULL || r->is_func || sfx != TY_NONE)
+        cv_late("%s is not a SUB", upper(t->text));
+    /* Python's list is unbounded: past MAXARGS an argument is still
+       read, into the spare, and counted - it is refused below either
+       way, as it is there */
+    while (accept_op(",")) {
+        struct arg *a = nargs < MAXARGS ? &args.a[nargs] : &spare;
+
+        if (is_op(",", 0) || stmt_end()) {
+            a->kind = ARG_NONE;
+            a->s = NULL;
+            a->v.code = NULL;
+            a->v.ty = TY_NONE;
+            a->v.stype = NULL;
+            a->v.tm = 0;
+        } else
+            arg_item(a);
+        nargs++;
+    }
+    args.n = nargs < MAXARGS ? nargs : MAXARGS;
+    if (nargs > 16)
+        cv_late("Too many arguments for a thread");
+    if (nargs > r->nparams)
+        cv_err("too many arguments to '%s'", r->name);
+    if (r->nparams > MAXARGS)
+        mm_error("line %d: too many arguments", cv.lineno);
+    ent.n = r->nparams;
+    for (k = 0; k < r->nparams; k++) {
+        struct sym *p = r->params[k];
+        struct arg *a = (k < args.n) ? &args.a[k] : NULL;
+        struct arg *e = &ent.a[k];
+        struct val val;
+
+        e->kind = ARG_NONE;
+        e->s = NULL;
+        e->v.code = NULL;
+        e->v.ty = TY_NONE;
+        e->v.stype = NULL;
+        e->v.tm = 0;
+        if (a == NULL || a->kind == ARG_NONE)
+            continue;
+        if (p->stype != NULL
+            || ((a->kind == ARG_VAR || a->kind == ARG_ELEM)
+                && a->s->stype != NULL))
+            cv_late("Invalid argument for a thread");
+        if (p->is_array) {
+            if (a->kind != ARG_ARRAY)
+                cv_err("'%s' expects a whole array here", r->name);
+            if (a->s->is_param || strcmp(a->s->declared_in, "") != 0)
+                cv_late("Only a global array can be passed to a thread");
+            *e = *a;
+            continue;
+        }
+        if (a->kind == ARG_ARRAY)
+            cv_err("unexpected array argument");
+        if (a->kind == ARG_VAR) {
+            val.code = a->s->acc;
+            val.ty = a->s->ty;
+            val.stype = NULL;
+            val.tm = 0;
+        } else
+            val = a->v;
+        e->kind = ARG_VAL;
+        if (p->ty == TY_S) {
+            pre[npre++] = sfmt("mm_thr_args(%s);", as_str(val));
+            e->v.code = sfmt("mm_thr_gets(%d)", v);
+            e->v.ty = TY_S;
+        } else if (p->ty == TY_I) {
+            pre[npre++] = sfmt("mm_thr_argi(%s);", as_int(val));
+            e->v.code = sfmt("mm_thr_geti(%d)", v);
+            e->v.ty = TY_I;
+        } else {
+            pre[npre++] = sfmt("mm_thr_argf(%s);", as_flt(val));
+            e->v.code = sfmt("mm_thr_getf(%d)", v);
+            e->v.ty = TY_F;
+        }
+        v++;
+    }
+    text = emit_call(r, &ent).code;
+    name = sfmt("__mm_thr_%d", cv.nthr_entries);
+    if (cv.mode == M_EMIT) {
+        GROW(cv.thr_entries, cv.nthr_entries, cv.cthr_entries);
+        cv.thr_entries[cv.nthr_entries].name = pstr(name);
+        cv.thr_entries[cv.nthr_entries].call = pstr(text);
+        cv.nthr_entries++;
+    }
+    emit(sfmt("mm_thr_new(%s, %s, %s);", n,
+              opt[0] ? opt[0] : "-1LL", opt[3] ? opt[3] : "-1LL"));
+    if (opt[1] != NULL || opt[2] != NULL)
+        emit(sfmt("mm_thr_size(-1LL, %s, %s);",
+                  opt[1] ? opt[1] : "-1LL", opt[2] ? opt[2] : "-1LL"));
+    for (k = 0; k < npre; k++)
+        emit(pre[k]);
+    emit(sfmt("mmth_go(%s);", name));
 }
 
 /* -- GOSUB / RETURN -------------------------------------------------- */
@@ -4405,7 +5011,8 @@ static struct flat d3_array(int ty)
 }
 
 /* n [, n ...] as one statement.  Each call answers 1 to end it there,
- * as an error, or HIDE's early return, ends cmd_3D's loop over them. */
+ * as an error ends cmd_3D's loop over them.  HIDE skips an object
+ * already hidden and goes on (PicoMite #132). */
 static void d3_each(const char *fn, const char *pre)
 {
     const char *calls = NULL, *call;
@@ -4561,6 +5168,7 @@ void do_draw3d(void)
 void do_tilemap(void)
 {
     /* TILEMAP CREATE label, id, slot, tw, th, tpr, cols, rows
+       TILEMAP LOAD file$, id, slot, tw, th, tpr
        TILEMAP ATTR label, id, n
        TILEMAP DESTROY id
        TILEMAP SET id, col, row, tile
@@ -4597,6 +5205,21 @@ void do_tilemap(void)
         int_args(a, 7);
         emit(sfmt("mmt_create(%d, %s, %s, %s, %s, %s, %s, %s);",
                   at, a[0], a[1], a[2], a[3], a[4], a[5], a[6]));
+        return;
+    }
+    if (is_kw("LOAD", 1)) {
+        /* TILEMAP LOAD file$, id, slot, tw, th, tpr (PicoMite
+           dba7552): CREATE with the map from a text file */
+        struct val v;
+
+        cv.i += 2;
+        v = expr();
+        if (v.ty != TY_S)
+            cv_err("TILEMAP LOAD wants a file name");
+        expect_op(",");
+        int_args(a, 5);
+        emit(sfmt("mmt_load(%s, %s, %s, %s, %s, %s);",
+                  v.code, a[0], a[1], a[2], a[3], a[4]));
         return;
     }
     if (is_kw("ATTR", 1)) {
@@ -4700,29 +5323,49 @@ static void do_restore(void)
     struct tok *t;
     const char *canon = NULL;
     struct label *l;
-    int sfx;
+    struct val v;
+    int sfx, single;
 
     if (stmt_end()) {
         emit("mm_restore(0);");
         return;
     }
-    t = nxt();
-    if (t->kind == T_NUM && strcmp(t->up, "I") == 0)
+    /* One token to the end of the statement: a line number, or a name
+       that is a label first and a variable second (cmd_restore, PicoMite
+       #103) - resolved here, as before. */
+    t = peek(0);
+    cv.i++;
+    single = stmt_end();
+    cv.i--;
+    if (single && t->kind == T_NUM && strcmp(t->up, "I") == 0)
         canon = t->text;
-    else if (t->kind == T_ID)
+    else if (single && t->kind == T_ID) {
         canon = split_suffix(t->text, &sfx);
-    else
-        cv_err("RESTORE needs a label or line number");
-    l = label_rec(canon);
-    if (!l->has_data_at) {
-        /* a bare name that is a variable is evaluated for the label
-         * (cmd_restore, issue #103), which is not translated */
-        if (t->kind == T_ID && sym_lookup(canon) != NULL)
-            cv_err("unknown label '%s' in RESTORE", t->text);
-        missing_target(canon, "RESTORE", t->text);
+        if (!label_rec(canon)->has_data_at && sym_lookup(canon) != NULL)
+            canon = NULL;               /* a variable: the expression below */
+    }
+    if (canon != NULL) {
+        cv.i++;
+        l = label_rec(canon);
+        if (!l->has_data_at) {
+            missing_target(canon, "RESTORE", t->text);
+            return;
+        }
+        emit(sfmt("mm_restore(%d);", l->data_at));
         return;
     }
-    emit(sfmt("mm_restore(%d);", l->data_at));
+    /* Anything else is an expression, evaluated when the statement runs:
+       a string names a label, a number a line - RESTORE l$, RESTORE
+       CHOICE(n = 1, "one", "two"), RESTORE b + 20.  The program carries
+       a table of its labels for it. */
+    v = expr();
+    cv.uses_restore_expr = 1;
+    if (v.ty == TY_S)
+        emit(sfmt("mm_restore_name(%s, __mmb_rtab_k, __mmb_rtab_at);",
+                  v.code));
+    else
+        emit(sfmt("mm_restore_line(%s, __mmb_rtab_k, __mmb_rtab_at);",
+                  as_int(v)));
 }
 
 /* -- SORT ------------------------------------------------------------ */
@@ -5187,11 +5830,19 @@ static void do_array_cmd(int is_math)
         val = expr();
         expect_op(",");
         dst = arrayref(1);
-        if (src->ty != dst->ty)
+        if (src->ty != dst->ty && (src->ty == TY_S || dst->ty == TY_S))
             cv_err("%s needs both arrays to be the same type", op);
         sf = array_flat(src);
         df = array_flat(dst);
         cv.uses_array = 1;
+        if (src->ty != dst->ty) {
+            /* a float array into an integer one or the other way:
+               MMBasic takes any mix (array_add, cmd_math SCALE) */
+            emit(sfmt("mm_arr_%s_%s(%s, %s, %s, %s, %s);", lower(op),
+                      src->ty == TY_F ? "fi" : "if", sf.ptr, sf.cnt,
+                      as_flt(val), df.ptr, df.cnt));
+            return;
+        }
         if (src->ty == TY_S) {
             if (strcmp(op, "SCALE") == 0)
                 cv_err("SCALE does not apply to a string array");
@@ -5217,6 +5868,34 @@ static void do_array_cmd(int is_math)
             emit(sfmt("%s(%s, %s, %s, %s, %s);",
                       fn, sf.ptr, sf.cnt, cval, df.ptr, df.cnt));
         }
+        return;
+    }
+    if (strcmp(op, "CLAMP") == 0) {
+        /* MATH CLAMP in(), lo, hi, out() - every element limited to
+           lo..hi, any mix of integer and float (cmd_math CLAMP, MATH
+           only).  The limits are evaluated before the out() array, as
+           the reference's getnumber calls are. */
+        struct sym *src, *dst;
+        struct val lo, hi;
+        struct flat sf, df;
+
+        if (!is_math)
+            cv_err("CLAMP is a MATH sub-command, not an ARRAY one");
+        src = arrayref(1);
+        expect_op(",");
+        lo = expr();
+        expect_op(",");
+        hi = expr();
+        expect_op(",");
+        dst = arrayref(1);
+        if (src->ty == TY_S || dst->ty == TY_S)
+            cv_err("CLAMP does not apply to a string array");
+        sf = array_flat(src);
+        df = array_flat(dst);
+        cv.uses_array = 1;
+        emit(sfmt("mm_arr_clamp(%s, %d, %s, %s, %s, %s, %d, %s);",
+                  sf.ptr, src->ty == TY_I, sf.cnt, as_flt(lo), as_flt(hi),
+                  df.ptr, dst->ty == TY_I, df.cnt));
         return;
     }
     if (strcmp(op, "POWER") == 0) {
@@ -5741,6 +6420,9 @@ static void do_array_cmd(int is_math)
 
 static void do_open(void)
 {
+    struct tok *t0 = peek(0);
+    const char *lit = (t0 != NULL && t0->kind == T_STR && is_kw("AS", 1))
+                      ? pstr(t0->text) : NULL;
     struct val name = expr();
     struct tok *t;
     const char *mode;
@@ -5748,8 +6430,32 @@ static void do_open(void)
 
     if (name.ty != TY_S)
         cv_err("OPEN needs a file name string");
-    if (!accept_kw("FOR"))
-        cv_err("serial ports (OPEN comspec$ AS #n) are not supported");
+    if (!accept_kw("FOR")) {
+        /* OPEN comspec$ AS #n - a serial port (Serial.c SerialOpen):
+           "port:baud,buffer,interrupt,level,options".  The interrupt is
+           a SUB named inside the string, so it can be armed only when
+           the string is written out here; the runtime refuses one in a
+           spec it is given otherwise. */
+        const char *handler = NULL, *nm;
+
+        if (!accept_kw("AS"))
+            cv_err("OPEN comspec$ AS #n");
+        if (is_kw("GPS", 0))
+            cv_err("OPEN comspec$ AS GPS is not translated");
+        fn = channel();
+        if (lit != NULL) {
+            nm = com_interrupt(lit);
+            if (nm != NULL)
+                handler = handler_named(nm);
+        }
+        emit(sfmt("mm_open_com(%s, %s, %d);", name.code, fn,
+                  lit != NULL ? 1 : 0));
+        if (handler != NULL) {
+            cv.uses_interrupts = 1;
+            emit(sfmt("mmi_com_int(%s, %s);", fn, handler));
+        }
+        return;
+    }
     t = nxt();
     if (t->kind != T_ID || (strcmp(t->up, "INPUT") != 0
                             && strcmp(t->up, "OUTPUT") != 0
@@ -6435,13 +7141,13 @@ static void do_if(void)
     emit("}");
 }
 
-/* A block opened and closed on the line - IF x THEN FOR i = 1 TO 3 : ... :
- * NEXT i, or a DO ... LOOP - is the interpreter's as much as any statement,
- * so only a block still open at the line's end is refused (a user's Life
- * program, 10 Nov 2026: refused at its FOR, before the NEXT that closes
- * it).  A failure inside drops the blocks it opened and the inline depth,
- * as the Python's finally does: left behind, the FOR's block swallowed the
- * rest of the program and the last SUB was reported unterminated. */
+/* A block may open and close on the same line -
+ * `If k Then For n = 1 To 3 : Print n; : Next n` - so the depth is
+ * judged once the line's statements are done, not after each one.
+ * Whatever happens inside, inline_depth comes back down and the blocks
+ * this line opened go with it, as the Python's finally does: left
+ * raised, every later END SUB read as a RETURN and the only error was
+ * the last SUB in the file reported unterminated (#44). */
 static void inline_statements(void)
 {
     int depth = cv.nblocks;
@@ -6457,9 +7163,14 @@ static void inline_statements(void)
         }
         err_jmp = saved;
     } else {
+        /* re-raise as it stands: err_msg and err_late untouched */
         err_jmp = saved;
         cv.inline_depth--;
         cv.nblocks = depth;
+        if (err_jmp == NULL) {
+            fprintf(stderr, "mmbc: MMError: %s\n", err_msg);
+            exit(2);
+        }
         longjmp(*err_jmp, 1);
     }
     cv.inline_depth--;

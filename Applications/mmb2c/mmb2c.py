@@ -95,6 +95,7 @@ BUILTINS = {
     'TAB': (1, 1), 'TIMER': (0, 0), 'BIT': (2, 2), 'BYTE': (2, 2),
     'CHR$': (1, 1), 'LEFT$': (2, 2), 'RIGHT$': (2, 2), 'MID$': (2, 3),
     'STR$': (1, 4), 'HEX$': (1, 2), 'OCT$': (1, 2), 'BIN$': (1, 2),
+    'BASE$': (2, 3),
     'UCASE$': (1, 1), 'LCASE$': (1, 1), 'SPACE$': (1, 1),
     'STRING$': (2, 2), 'LTRIM$': (1, 1), 'RTRIM$': (1, 1),
     'FORMAT$': (1, 2),
@@ -146,7 +147,7 @@ RAWARG = ('CHOICE', 'BOUND', 'TRIM$', 'DATETIME$', 'DAY$', 'EPOCH',
           'JSON$')
 
 # built-ins that return a string (and therefore consume a scratch buffer)
-STRFUNCS = ('CHR$', 'LEFT$', 'RIGHT$', 'MID$', 'STR$', 'HEX$', 'OCT$',
+STRFUNCS = ('CHR$', 'LEFT$', 'RIGHT$', 'MID$', 'STR$', 'HEX$', 'OCT$', 'BASE$',
             'BIN$', 'UCASE$', 'LCASE$', 'SPACE$', 'STRING$', 'LTRIM$',
             'RTRIM$', 'TAB', 'FORMAT$', 'TRIM$', 'FIELD$', 'DATE$',
             'TIME$', 'DATETIME$', 'DAY$', 'BIN2STR$', 'INPUT$', 'DIR$',
@@ -173,8 +174,8 @@ RGBNAMES = {
 
 # The firmware's one-word commands (PicoMite AllCommands.h, its T_CMD
 # entries).  The tokeniser makes each a command wherever it stands, so
-# none of them is ever a variable's name; one that reaches a statement
-# as a bare name is a command we do not translate.
+# one that reaches a statement as a bare name is a command we do not
+# translate - with one exception, CMD_NAME_NOT_VAR below.
 FW_COMMANDS = frozenset((
     'ADC', 'ARC', 'ASTRO', 'AUTOSAVE', 'BACKLIGHT', 'BEZIER', 'BITSTREAM',
     'BLIT', 'BLUETOOTH', 'BOX', 'CALC', 'CALL', 'CAMERA', 'CASE', 'CAT',
@@ -195,9 +196,21 @@ FW_COMMANDS = frozenset((
     'RESOLUTION', 'RESTORE', 'RETURN', 'RMDIR', 'RTC', 'RUN', 'SAVE',
     'SEEK', 'SERVO', 'SET', 'SETPIN', 'SETTICK', 'SLEW', 'SORT', 'SPI',
     'SPI2', 'SPRITE', 'STAR', 'STATIC', 'STEPPER', 'STRUCT', 'SUB', 'SYNC',
-    'TEXT', 'TILE', 'TILEMAP', 'TIMER', 'TMC22XX', 'TRACE', 'TRIANGLE',
-    'TURTLE', 'TYPE', 'VAR', 'WAIT', 'WATCHDOG', 'WEB', 'WHILE', 'WII',
+    'TEXT', 'THREAD', 'TILE', 'TILEMAP', 'TIMER', 'TMC22XX', 'TRACE',
+    'TRIANGLE', 'TURTLE', 'TYPE', 'VAR', 'WAIT', 'WATCHDOG', 'WEB', 'WHILE', 'WII',
     'WS2812', 'XMODEM', 'YMODEM', 'ZMODEM'
+))
+
+# A command's name as a variable's (PicoMite #149, 07baeff): at the start
+# of a statement NAME = x is an assignment, so a program that used the
+# name before the command existed still runs - flash = 1, line = 3.  (A
+# suffixed NAME$, NAME% or NAME! was never a command here.)  Not where
+# the name is also a keyword, operator or function, whose variable could
+# not be read back, nor where NAME = is the command's own syntax; and
+# not an array element - IF (x) = y is the command.
+CMD_NAME_NOT_VAR = frozenset((
+    'TIMER', 'DATE$', 'TIME$', 'FOR', 'ELSE', 'GOTO', 'GOSUB', 'WHILE',
+    'FLAGS', 'CASE', 'REM', 'RUN', 'DATA'
 ))
 
 # The firmware's functions (AllCommands.h, its T_FUN and T_FNA entries).
@@ -1358,6 +1371,29 @@ def const_or_literal_expr(text):
     return const_c_expr(''.join(out))
 
 
+def const_int_value(text):
+    """The integer an emitted expression is, when it is one integer
+    literal once casts, brackets and a sign are taken off - a CONST
+    arrives as its value's text, so `CONST W = 8: DIM a$(3) LENGTH W` is
+    one.  None for anything else, which only run time can answer."""
+    t = text.replace('(MMINTEGER)', '').replace(' ', '')
+    neg = False
+    while True:
+        if len(t) >= 2 and t[0] == '(' and t[-1] == ')':
+            t = t[1:-1]
+        elif t[:1] == '-' and not neg:
+            neg = True
+            t = t[1:]
+        else:
+            break
+    if t.endswith('LL'):
+        t = t[:-2]
+    if not t or len(t) > 18 or not all('0' <= c <= '9' for c in t):
+        return None             # (18 digits: what mmbc's long long holds)
+    n = int(t)
+    return -n if neg else n
+
+
 def fold_toint(v):
     """mm_toint at translate time: the C text of the integer a float
     becomes, rounded half away from zero below 2^52 as the runtime does.
@@ -1496,6 +1532,7 @@ class Conv(object):
         self.uses_array = False     # whole-array ops/REDIM/MATH(): mmb_array.h
         self.uses_lstring = False   # LONGSTRING: pulls in mmb_lstring.h
         self.uses_datetime = False  # DATE$/TIME$/EPOCH etc: mmb_datetime.h
+        self.uses_restore_expr = False  # RESTORE expr: the label table
         self.uses_data = False      # DATA/READ/RESTORE: mmb_data.h
         self.uses_misc = False      # GOSUB/BIT/FLAG/BIN2STR etc: mmb_misc.h
         self.uses_pulse = False     # PULSE: pulls in mmb_pulse.h
@@ -1522,7 +1559,6 @@ class Conv(object):
         # FRAMEBUFFER LAYER with a transparent colour: the colour is
         # run-time state (the firmware's transparentlow/high), kept in
         # an emitted global that MERGE reads when it names no colour
-        self.uses_fbt = False
         # CALL by name: one dispatcher per distinct argument shape,
         # emitted after the routine bodies (see call_dispatch)
         self.call_disp = []
@@ -1559,6 +1595,10 @@ class Conv(object):
         # the statements before it, so the poll sites are emitted for
         # the whole program or none of it
         self.uses_interrupts = False
+        # THREAD (mmb_thread.h): the poll sites, the serviced waits and
+        # each THREAD START's entry, written after the routines
+        self.uses_threads = False
+        self.thr_entries = []
         self.uses_cmdline = False       # MM.CMDLINE$: main takes argv
         # depth of single-line IF bodies being emitted: END SUB means
         # "return now" in there, not "the routine ends here"
@@ -1783,17 +1823,61 @@ class Conv(object):
     # MERGE.  MMBasic's T and 2 name buffers this machine does not
     # have, so they are refused rather than quietly becoming one of
     # these three.
-    FB_BUFS = (('N', 0), ('F', 1), ('L', 2))
+    FB_BUFS = (('N', 0), ('F', 1), ('L', 2), ('2', 3), ('T', 4))
 
     def fb_buf(self):
         """Which framebuffer a FRAMEBUFFER argument names, as a C
         expression - a constant when it is written as a letter, and
         __mmb_fbsel() when the program works it out as it runs."""
+        t = self.peek()
+        if t is not None and t[0] == T_NUM and t[1] == '2' and t[2] == 'I':
+            # the second framebuffer: a number to the lexer
+            self.i += 1
+            return '3'
         e = self.kw_or_str(self.FB_BUFS, '__mmb_fbsel',
-                           "expected N, F or L")
+                           "expected N, F, L, 2 or T")
         if not e.isdigit():
             self.uses_fbsel = True
         return e
+
+    def warp_array(self):
+        """An integer array for FRAMEBUFFER WARPH, WARPV, AFFINE and SPAN,
+        as 'first element, count' - or 'NULL, -1' for an array that is
+        not integer and 'NULL, -2' for one of more dimensions, which the
+        runtime refuses in parseintegerarray's words when the line runs.
+        warp_array in mmbc_stmt.c."""
+        if not self.is_array_arg():
+            self.late("Invalid syntax")
+        s = self.arrayref(True)
+        if s.ty != TY_I:
+            return 'NULL, -1'
+        if not (s.is_param or s.dynamic) and len(s.dims) != 1:
+            return 'NULL, -2'
+        p, c = self.array_flat(s)
+        return '%s, %s' % (p, c)
+
+    def warp_opts(self, mx, arr):
+        """The optional arguments after the arrays, any of which may be
+        left empty (getcsargs' *argv[i] test): up to mx of them, the one
+        at arr (-1 for none) an array.  Returns (each as a C integer, '0'
+        for one left out; the array as warp_array gives it, 'NULL, 0'
+        without; has, bit k set for each given).  warp_opts in
+        mmbc_stmt.c."""
+        v = ['0'] * mx
+        av = 'NULL, 0'
+        has = 0
+        k = 0
+        while k < mx and self.accept_op(','):
+            if not (self.is_op(',') or self.stmt_end()):
+                has |= 1 << k
+                if k == arr:
+                    av = self.warp_array()
+                else:
+                    v[k] = self.as_int(self.expr())
+            k += 1
+        if not self.stmt_end():
+            self.late("Invalid syntax")
+        return v, av, has
 
     def stmt_end(self):
         # ELSE terminates a statement too, so that the PRINT in
@@ -3698,6 +3782,11 @@ class Conv(object):
             cf = {'HEX$': 'mm_hex', 'OCT$': 'mm_oct', 'BIN$': 'mm_bin'}[up]
             w = n(1) if len(args) > 1 else '0'
             return ('%s(%s, %s)' % (cf, n(0), w), TY_S)
+        if up == 'BASE$':
+            # BASE$(base, n [, digits]) (PicoMite b2ded8c): HEX$ in
+            # any base from 2 to 36
+            w = n(2) if len(args) > 2 else '0'
+            return ('mm_base_s(%s, %s, %s)' % (n(0), n(1), w), TY_S)
         if up == 'UCASE$':
             return ('mm_ucase(%s)' % s(0), TY_S)
         if up == 'LCASE$':
@@ -4172,8 +4261,8 @@ class Conv(object):
             # SPRITE(selector, ...) - Sprite.c fun_sprite, engine in
             # mmb_sprite.h.  The letters become the reference's own t
             # codes; V and D return floats (a bearing in radians and a
-            # centre distance), everything else integers.  SPRITE(B...)
-            # is the bounds-analysis machinery and is not translated.
+            # centre distance), everything else integers.  SPRITE(B, n
+            # [, side]) is the background collision, mms_spriteb.
             self.uses_sprite = True
             self.uses_blit = True
             self.expect_op('(')
@@ -4206,14 +4295,12 @@ class Conv(object):
             for nm, code in (('W', 1), ('H', 2), ('X', 3), ('Y', 4),
                              ('L', 5), ('C', 6), ('V', 7), ('T', 8),
                              ('E', 9), ('D', 10), ('A', 11), ('N', 12),
-                             ('S', 13)):
+                             ('S', 13), ('B', 14)):
                 if self.is_kw(nm):
                     self.i += 1
                     sel = code
                     break
             if sel is None:
-                if self.is_kw('B'):
-                    self.err('SPRITE(B ...) is not translated')
                 self.err('SPRITE() wants a selector letter')
             if sel == 13:
                 # SPRITE(S) - the sprite that triggered the last
@@ -4809,13 +4896,11 @@ class Conv(object):
             # for itself, so none of them is BASIC.  #COMMENT START to
             # #COMMENT END makes the lines between comments, an MMDEBUG
             # statement is one unless #MMDEBUG ON, and a '#' line it does
-            # not know is dropped.  #DEFINE and #MMDEBUG ON are refused:
-            # commented out as statements, their substitutions vanished
-            # and the code inside a #COMMENT was compiled, with rc 0.
-            # #INCLUDE has gone already (include_splice) but for a file
-            # that could not be read.  (Plain LOAD and RUN have no '#' lines
-            # at all - "Invalid character" - so a program with them is
-            # one for that loader.)
+            # not know is dropped.  #INCLUDE and #DEFINE have been done
+            # already (loader_directives), and their lines go too.
+            # #MMDEBUG ON is refused.  (Plain LOAD and RUN have no '#'
+            # lines at all - "Invalid character" - so a program with them
+            # is one for that loader.)
             sq = loader_squash(self.lines[i])
             if ignore and not sq.startswith('#COMMENT END'):
                 self.lines[i] = ''
@@ -4826,8 +4911,7 @@ class Conv(object):
                 # only DEFINE is a checkstring, which steps over a blank
                 wd = w[1:] if w[:1] == ' ' else w
                 if wd.startswith('DEFINE') and not loader_namechar(wd[6:7]):
-                    self.errors.append("line %d: #DEFINE is not translated"
-                                       % self.lineno)
+                    pass
                 elif w.startswith('COMMENT END'):
                     ignore = False
                 elif w.startswith('COMMENT START'):
@@ -4838,9 +4922,6 @@ class Conv(object):
                                        "translated" % self.lineno)
                 elif w.startswith('MMDEBUG OFF'):
                     debugoff = True
-                elif w.startswith('INCLUDE'):
-                    self.errors.append("line %d: cannot read the #INCLUDE "
-                                       "file" % self.lineno)
                 self.lines[i] = ''
                 i += 1
                 continue
@@ -5627,6 +5708,12 @@ class Conv(object):
         'FONTWIDTH':  ('mm_fontwidth()', TY_I),
         'HPOS':       ('mm_hpos()', TY_I),
         'VPOS':       ('mm_vpos()', TY_I),
+        # COLOUR's ink and paper (MM_Misc.c fun_info: gui_fcolour and
+        # gui_bcolour), in either spelling
+        'FCOLOUR':    ('mm_fg()', TY_I),
+        'FCOLOR':     ('mm_fg()', TY_I),
+        'BCOLOUR':    ('mm_bg()', TY_I),
+        'BCOLOR':     ('mm_bg()', TY_I),
         'DEVICE':     ('mm_device()', TY_S),
         'PLATFORM':   ('mm_platform()', TY_S),
         'PATH':       ('mm_path()', TY_S),
@@ -5661,6 +5748,16 @@ class Conv(object):
         # and QWIIC socket are on I2C, GP20/GP21, which the kernel runs
         # - the firmware's answer for OPTION SYSTEM I2C on those pins
         'SYSTEM I2C': (c_string_literal('I2C'), TY_S),
+        # the firmware's "Ready", "Not present" or "Not Configured" for
+        # B:.  The card here is the root filesystem, so a program that
+        # is running can only be told it is ready.
+        'SDCARD':     (c_string_literal('Ready'), TY_S),
+        # C:, a USB flash drive (PicoMite 147a93d): the kernel has no
+        # USB mass storage, the firmware's answer for a build without it
+        'USBDRIVE':   (c_string_literal('Not Configured'), TY_S),
+        # 1 while a telnet client has the console (a WebMite's, 94c7a0f):
+        # the kernel has no telnet console
+        'TELNET':     ('0LL', TY_I),
     }
     # ... and the ones that take an expression after the keyword.
     MMINFO_ARG = {
@@ -5746,6 +5843,31 @@ class Conv(object):
             self.i += 1
             self.expect_op(')')
             return ('8LL', TY_I)
+        if two == 'BBC BUFFER':
+            # MM.INFO(BBC BUFFER [channel]) (PicoMite 6f263f7): the
+            # notes a PLAY BBC SOUND queue takes before it waits, or with
+            # no channel the fewest of the four - the kernel's ADVAL(-5)
+            # to (-8)
+            self.i += 1
+            ch = '-1LL'
+            if not self.is_op(')'):
+                ch = self.as_int(self.expr())
+            self.expect_op(')')
+            return ('mm_bbc_free(%s)' % ch, TY_I)
+        if one == 'THREAD':
+            # MM.INFO(THREAD) the running thread (0 the main program),
+            # MM.INFO(THREAD n) its state, MM.INFO(THREAD LOCK k) the
+            # thread that has lock k - mmb_thread.c
+            if two == 'THREAD LOCK':
+                self.i += 1
+                k = self.as_int(self.expr())
+                self.expect_op(')')
+                return ('mm_thr_lockowner(%s)' % k, TY_I)
+            if self.accept_op(')'):
+                return ('mm_thr_id()', TY_I)
+            n = self.as_int(self.expr())
+            self.expect_op(')')
+            return ('mm_thr_state(%s)' % n, TY_I)
         if one == 'PIN':
             # MM.INFO(PIN n): the pin's function as the firmware names
             # it - mmg_pininfo, beside SETPIN in mmb_gpio.h
@@ -5805,6 +5927,10 @@ class Conv(object):
             self.uses_flash = True
             return ('(MMINTEGER)(long)mmf_addr(%s)' % self.as_int(a), TY_I)
         if one == 'FONT':
+            # MM.INFO(FONT): the current font's number, as fun_info's
+            # (gui_font >> 4) + 1 - the same 1..16 FONT takes
+            if self.accept_op(')'):
+                return ('mm_font_no()', TY_I)
             # MM.INFO(FONT ADDRESS n) - where font n's glyphs are, so a
             # program can draw them itself.
             t = self.nxt()
@@ -5830,10 +5956,12 @@ class Conv(object):
         self.err("MM.INFO(%s ...) is not supported; translated are "
                  "DEVICE, PLATFORM, PATH, CURRENT, DRIVE, VERSION, "
                  "ERRNO, ERRMSG, FLAGS, FONTHEIGHT, FONTWIDTH, HPOS, "
-                 "VPOS, UPTIME, DISK SIZE, FREE SPACE, PSRAM SIZE, HEAP, WRITEBUFF, "
-                 "LCDPANEL, SYSTEM I2C, IP ADDRESS, "
-                 "MAX CONNECTIONS, OPTION BASE, PIN n, PINNO, FILESIZE, "
-                 "EXISTS FILE, EXISTS DIR, FONT ADDRESS n and "
+                 "VPOS, FCOLOUR, BCOLOUR, UPTIME, DISK SIZE, FREE SPACE, PSRAM SIZE, HEAP, WRITEBUFF, "
+                 "LCDPANEL, SYSTEM I2C, SDCARD, USBDRIVE, TELNET, "
+                 "IP ADDRESS, MAX CONNECTIONS, BBC BUFFER [channel], "
+                 "THREAD [n | LOCK k], "
+                 "OPTION BASE, PIN n, PINNO, FILESIZE, "
+                 "EXISTS FILE, EXISTS DIR, FONT, FONT ADDRESS n and "
                  "FLASH ADDRESS n" % t[1])
 
     # OPTION sub-keywords that configure a PicoMite rather than a
@@ -5852,8 +5980,8 @@ class Conv(object):
         'DISK', 'DISPLAY', 'F1', 'F5', 'F6', 'F7', 'F8', 'F9', 'FAST',
         'GPS', 'GUI', 'HDMI', 'HEARTBEAT', 'KEYBOARD', 'LCD', 'LCD320',
         'LCDPANEL', 'LIST', 'LOCAL', 'LOGGING', 'MODBUFF', 'MOUSE',
-        'PICO', 'PIN', 'PLATFORM', 'POWER', 'PROFILING', 'PS2',
-        'PSRAM', 'RESET', 'RTC', 'SCREEN', 'SDCARD', 'SERIAL',
+        'PICO', 'PIN', 'PLATFORM', 'POWER', 'PROFILING',
+        'PS2', 'PSRAM', 'RESET', 'RTC', 'SCREEN', 'SDCARD', 'SERIAL',
         'SYSTEM', 'TELNET', 'TFTP', 'TOUCH', 'TRACECACHE', 'VCC',
         'VGA', 'WEB', 'WIFI',
     )
@@ -6019,6 +6147,46 @@ class Conv(object):
             self.emit('mmg_webs_port(%s);' % self.as_int(self.expr()))
             return
         name = t[2] if t[0] == T_ID else str(t[1])
+        # OPTION PICOMITE does nothing, whatever follows it, and says
+        # nothing (PicoMite 1615889): Colour Maximite 2 programs carry
+        # it, and a warning on every one of them would be noise.
+        if name == 'PICOMITE':
+            self.skip_statement()
+            return
+        # OPTION PRINTSCREEN ON | OFF and FORMAT BMP | PNG (PicoMite
+        # cd8582c, 0684c45): while it is on, the Print Screen key saves
+        # the screen and the program never sees the key (mm_prtscr in
+        # mmb_runtime.c).  The key is looked for by the statement poll,
+        # so ON and OFF bring mmb_int.h and its poll sites in.
+        if name == 'PRINTSCREEN':
+            self.i += 1
+            if self.accept_kw('FORMAT'):
+                if self.accept_kw('PNG'):
+                    self.emit('mm_prtscr(3);')
+                elif self.accept_kw('BMP'):
+                    self.emit('mm_prtscr(2);')
+                else:
+                    self.note("Invalid syntax")
+                    self.skip_statement()
+            elif self.accept_kw('ON'):
+                self.uses_interrupts = True
+                self.emit('mm_prtscr(1);')
+                self.emit('mmi_prtscr(1);')
+            elif self.accept_kw('OFF'):
+                self.uses_interrupts = True
+                self.emit('mm_prtscr(0);')
+                self.emit('mmi_prtscr(0);')
+            else:
+                self.note("Invalid syntax")
+                self.skip_statement()
+            return
+        # OPTION MILLISECONDS adds .mmm to TIME$ there; here the clock
+        # has whole seconds, which is a difference, so it says so.
+        if name == 'MILLISECONDS':
+            self.warn('OPTION MILLISECONDS is ignored: TIME$ keeps whole '
+                      'seconds on this machine')
+            self.skip_statement()
+            return
         if name in self.OPT_CONFIG:
             self.warn('OPTION %s configures a PicoMite; it has no effect '
                       'on a translated program and is ignored' % name)
@@ -6052,12 +6220,32 @@ class Conv(object):
             self.err("%s is only valid inside a SUB or FUNCTION" % kw)
         static = (kw == 'STATIC')
 
-        # optional leading type applying to the whole list
+        # optional leading type applying to the whole list: INTEGER,
+        # FLOAT, STRING or a TYPE's name, after an optional AS - cmd_dim
+        # steps over an AS first, so DIM AS INTEGER a, b is DIM INTEGER
+        # a, b (FUZIX #45), and CheckIfTypeSpecified takes a TYPE too
         group_ty = None
+        group_stype = None
         t = self.peek()
+        t1 = self.peek(1)
+        if t is not None and t[0] == T_ID and t[2] == 'AS' \
+                and t1 is not None and t1[0] == T_ID \
+                and (t1[2] in ('INTEGER', 'FLOAT', 'STRING')
+                     or split_suffix(t1[1])[0] in self.types):
+            self.i += 1
+            t = t1
+            t1 = self.peek(1)
         if t is not None and t[0] == T_ID and t[2] in ('INTEGER', 'FLOAT',
                                                        'STRING'):
             group_ty = self.type_word()
+        elif t is not None and t[0] == T_ID \
+                and split_suffix(t[1])[0] in self.types \
+                and t1 is not None and t1[0] == T_ID:
+            self.i += 1
+            group_stype = split_suffix(t[1])[0]
+            if static:
+                self.err("STATIC of a TYPE is not translated "
+                         "yet; use DIM or LOCAL")
 
         while True:
             if self.mode == 'emit':
@@ -6091,7 +6279,12 @@ class Conv(object):
                         break
                 self.expect_op(')')
             ty = sfx if sfx is not None else group_ty
-            stype = None
+            stype = group_stype
+            if stype is not None and sfx is not None:
+                self.err("'%s' has a type suffix but is "
+                         "declared AS a TYPE" % canon)
+            if stype is not None and self.is_kw('AS'):
+                self.err("a type is given twice for '%s'" % canon)
             if self.accept_kw('AS'):
                 w = self.peek()
                 if w is not None and w[0] == T_ID \
@@ -6143,13 +6336,26 @@ class Conv(object):
                 if ty != TY_S:
                     self.err("LENGTH is only for strings, and '%s' is not "
                              "one" % canon)
-                v = self.nxt()
-                if v[0] != T_NUM or v[2] != 'I':
-                    self.err("LENGTH takes a literal integer")
-                if int(v[1]) < 1 or int(v[1]) > 255:
-                    self.err("LENGTH must be 1..255")
-                if dims and int(v[1]) < MM_STRLEN:
-                    slen = int(v[1])
+                # An expression, as cmd_dim takes it (PicoMite #104).  On
+                # an array LENGTH sets the elements' spacing, so it has to
+                # be known here: a literal or a CONST.  On a scalar it
+                # changes nothing on this machine (decided 2026-10-21), so
+                # anything goes.  Judged in the declaration pass, which is
+                # where the spacing is recorded and where a CONST still
+                # carries its literal text (the emit pass sees the
+                # #define's name) - so refused with note(), as the
+                # constant-bounds refusal below is.
+                v = self.expr()
+                if self.mode == 'decl':
+                    n = const_int_value(v[0])
+                    if n is None:
+                        if dims:
+                            self.note("LENGTH of an array must be a "
+                                      "constant")
+                    elif n < 1 or n > 255:
+                        self.note("LENGTH must be 1..255")
+                    elif dims and n < MM_STRLEN:
+                        slen = n
 
             if self.mode == 'decl':
                 # DIMmed again, after an ERASE, with other bounds: it is
@@ -6870,6 +7076,12 @@ class Conv(object):
             self.i += 2
             return
 
+        # flash = 1: a variable with a command's name (CMD_NAME_NOT_VAR)
+        if t[0] == T_ID and up in FW_COMMANDS \
+                and up not in CMD_NAME_NOT_VAR and self.is_op('=', 1):
+            self.do_assign()
+            return
+
         if self.skip_type_block(up):
             return
         # A SUB the program defines WINS over a statement of the same
@@ -7021,6 +7233,13 @@ class Conv(object):
             self.i += 1
             self.do_fileword(up)
             return
+        if up == 'LIST' and self.is_kw('SERIAL', 1) and self.is_kw('PORTS', 2):
+            # LIST SERIAL PORTS (ours, Peter 26 Nov 2026): the ports this
+            # machine has, by the names OPEN takes - the other LISTs are
+            # the interpreter's and not translated
+            self.i += 3
+            self.emit('mm_list_serial();')
+            return
         if up == 'RENAME' or up == 'COPY':
             self.i += 1
             a = self.expr()
@@ -7070,10 +7289,12 @@ class Conv(object):
             return
         if up == 'ERASE':
             self.i += 1
+            self.thread_solo()
             self.do_erase()
             return
         if up == 'REDIM':
             self.i += 1
+            self.thread_solo()
             self.do_redim()
             return
         if up == 'MEMORY':
@@ -7180,6 +7401,7 @@ class Conv(object):
             return
         if up == 'CLEAR':
             self.i += 1
+            self.thread_solo()
             self.warn("CLEAR zeroes every global; static storage cannot be "
                       "handed back the way the interpreter does")
             self.emit('__mmb_clear();')
@@ -7217,78 +7439,84 @@ class Conv(object):
             return
         if up == 'MODE':
             # MODE 1  640x480, one bit    MODE 2  320x240, 16 colours
-            # The PicoMite VGA numbering, which is also the first two
-            # HDMI modes; the runtime maps it onto the kernel's own.
+            # MODE 3  640x480, 16 colours, a PC's only
+            # The PicoMite VGA and HDMI numbering; the runtime maps it
+            # onto the kernel's own.
             self.i += 1
             n = self.expr()
             self.emit('mm_mode(%s);' % self.as_int(n))
             return
         if up == 'FRAMEBUFFER':
-            # FRAMEBUFFER CREATE | LAYER | CLOSE [F|L] | WRITE N|F|L |
-            #             COPY s, d [, B] | MERGE [c] | WAIT
+            # FRAMEBUFFER CREATE [2] | LAYER [TOP] [c] | CLOSE [F|L|2|T] |
+            #             WRITE N|F|L|2|T | COPY s, d [, B] |
+            #             MERGE [c] [, B] | WAIT | WARPH | WARPV | AFFINE | SPAN
             #
-            # MMBasic's Draw.c cmd_framebuffer.  Two off-screen buffers:
-            # F, and the LAYER, which is another framebuffer in every
-            # respect except that MERGE puts it OVER F on the way to the
-            # screen, skipping a transparent colour.
+            # MMBasic's cmd_framebuffer, the VGA and HDMI PicoMite's.  Its
+            # off-screen buffers: F and 2, and the layers L and T, which
+            # that firmware's scanout shows over the screen, T over L,
+            # each skipping its own transparent colour.  On the board L is
+            # an off-screen buffer and the screen shows nothing but N (its
+            # SRAM has no room for a scanout layer, PC3-LAYER-MERGE.md),
+            # and 2 and T are refused; pc3host has all four and shows L
+            # and T as the firmware does (display.h).
             #
-            # That is MMBasic's TFT model rather than its VGA/HDMI one,
-            # where the layer is composited at scanout instead.  The
-            # choice is argued in PC3-LAYER-MERGE.md and comes down to
-            # SRAM: a scanout-time layer must live where core1 can DMA
-            # it, which is 40K off every process forever.  A program
-            # written for a PicoMite driving an ILI9341 runs unchanged.
+            # MERGE puts 2 over F, as the firmware does - or, with no 2,
+            # the layer over F: MMBasic's TFT model, a PicoMite driving an
+            # ILI9341, which every PC3 program before 2 used.
             #
             # A mode change discards the buffers, both here and in the
             # kernel, so CREATE belongs after MODE - which is also
             # where MMBasic wants it, setmode() closing every buffer.
             self.i += 1
             if self.accept_kw('CREATE'):
-                self.emit('mm_fb_create(1);')
+                # CREATE 2: the 2 is a number to the lexer
+                t = self.peek()
+                if (t is not None and t[0] == T_NUM and t[1] == '2'
+                        and t[2] == 'I'):
+                    self.i += 1
+                    self.emit('mm_fb_create(3);')
+                else:
+                    self.emit('mm_fb_create(1);')
                 return
             if self.accept_kw('LAYER'):
-                # FRAMEBUFFER LAYER [transparent] - the optional colour
-                # (0-15, default 0) is the transparent index a MERGE
-                # uses when it names none.  The firmware keeps it in
-                # transparentlow/high (V5.08.00 Draw.c:7375-7381), so
-                # it is run-time state and lives in an emitted global,
-                # not in the translator.
+                # FRAMEBUFFER LAYER [TOP] [transparent] - the optional
+                # colour (0-15, default 0) is the layer's transparent
+                # index, which the runtime keeps: the live layer is drawn
+                # through it, and a MERGE of the layer that names none
+                # uses it (transparentlow/high in the firmware).
+                which = 4 if self.accept_kw('TOP') else 2
+                c = '0'
                 if not self.stmt_end():
-                    self.uses_fbt = True
-                    self.emit('__mm_fbt = (int)(%s);'
-                              % self.as_int(self.expr()))
-                self.emit('mm_fb_create(2);')
+                    c = self.as_int(self.expr())
+                self.emit('mm_fb_layer(%d, %s);' % (which, c))
                 return
             if self.accept_kw('CLOSE'):
-                # CLOSE L closes the layer, CLOSE or CLOSE F the other
-                which = 2 if self.accept_kw('L') else 1
-                if which == 1:
-                    self.accept_kw('F')
-                self.emit('mm_fb_close(%d);' % which)
+                # CLOSE F, L, 2 or T closes that one; a bare CLOSE (or one
+                # naming N) closes them all, as closeframebuffer('A') does
+                which = '0'
+                if not self.stmt_end():
+                    which = self.fb_buf()
+                self.emit('mm_fb_close(%s);' % which)
                 return
             if self.accept_kw('MERGE'):
-                # FRAMEBUFFER MERGE [colour] [, B] - the transparent
-                # index, 0 to 15, defaulting to 0 as MMBasic's does.
-                #
-                # MMBasic's second argument asks for the merge to run on
-                # the OTHER CORE so BASIC carries on (FrameBuffer.c:1071
-                # pushes it down the multicore FIFO).  Accepted and not
-                # acted on, and that is not a divergence: on a VGA
-                # display the reference ignores it too - FrameBuffer.c
-                # :1084 sets background = 0 for every DISPLAY_TYPE from
-                # VGA222 up, which is this machine's class.  So the
-                # merge happens in the syscall, exactly as it does
-                # there.  R and A name modes this display has no
-                # equivalent for and are refused rather than quietly
-                # taken as B.
-                c = '__mm_fbt' if self.uses_fbt else '0'
+                # FRAMEBUFFER MERGE [colour] [, B] - the transparent index,
+                # 0 to 15: with a 2, 0 when left out, and B waits for the
+                # frame as the firmware's does; with only the layer, the
+                # layer's own index, and always at the top of the frame
+                # (mm_fb_merge2).  R and A ask for the merge to run on the
+                # other core, which the VGA and HDMI firmware does not do
+                # either, and are refused rather than quietly taken as B.
+                c = '0'
+                flags = 0
                 if not self.stmt_end():
                     if not self.is_op(','):
                         c = self.as_int(self.expr())
+                        flags |= 1
                     if self.accept_op(','):
                         if not self.accept_kw('B'):
                             self.err('FRAMEBUFFER MERGE takes only B here')
-                self.emit('mm_fb_merge(%s);' % c)
+                        flags |= 2
+                self.emit('mm_fb_merge2(%s, %d);' % (c, flags))
                 return
             if self.accept_kw('WRITE'):
                 self.emit('mm_fb_write(%s);' % self.fb_buf())
@@ -7307,8 +7535,75 @@ class Conv(object):
             if self.accept_kw('WAIT'):
                 self.emit('mm_fb_wait();')
                 return
+            if self.is_kw('WARPH') or self.is_kw('WARPV'):
+                # FRAMEBUFFER WARPH from, to, xoff%() [, step] [, first]
+                #           [, phase] [, edge] [, transparent] [, rows%()]
+                # FRAMEBUFFER WARPV from, to, yoff%() [, step] [, first]
+                #           [, phase] [, edge] [, transparent]
+                #
+                # MMBasic V8's raster commands (the PicoMite's Warp.c):
+                # each row (WARPH) or column (WARPV) of one buffer copied
+                # to another, moved by its band's offset.  The arguments
+                # are checked when the line runs, in MMBasic's order, so
+                # a short or long list is a late "Invalid syntax" as
+                # getcsargs' count is there.
+                vert = 1 if self.is_kw('WARPV') else 0
+                self.i += 1
+                s = self.fb_buf()
+                if not self.accept_op(','):
+                    self.late("Invalid syntax")
+                d = self.fb_buf()
+                if not self.accept_op(','):
+                    self.late("Invalid syntax")
+                a = self.warp_array()
+                o, ra, has = self.warp_opts(5 if vert else 6,
+                                            -1 if vert else 5)
+                self.emit('mm_fb_warp(%d, %s, %s, %s, %s, %s, %s, %s, %s, '
+                          '%s, %d, %d);' % (vert, s, d, a, ra, o[0], o[1],
+                                            o[2], o[3], o[4], has,
+                                            self.opt_base))
+                return
+            if self.accept_kw('AFFINE'):
+                # FRAMEBUFFER AFFINE from, to, u%(), v%(), du%(), dv%()
+                #           [, step] [, first] [, left] [, width] [, edge]
+                #           [, transparent]
+                # each row read from the source along a straight line
+                s = self.fb_buf()
+                if not self.accept_op(','):
+                    self.late("Invalid syntax")
+                d = self.fb_buf()
+                a = []
+                for _k in range(4):
+                    if not self.accept_op(','):
+                        self.late("Invalid syntax")
+                    a.append(self.warp_array())
+                o, ra, has = self.warp_opts(6, -1)
+                self.emit('mm_fb_affine(%s, %s, %s, %s, %s, %s, %s, %s, %s, '
+                          '%s, %s, %s, %d);' % (s, d, a[0], a[1], a[2], a[3],
+                                                o[0], o[1], o[2], o[3], o[4],
+                                                o[5], has))
+                return
+            if self.accept_kw('SPAN'):
+                # FRAMEBUFFER SPAN from, to, left%(), right%() [, step]
+                #           [, first] [, fill] [, transparent] [, outside]
+                # each row copied only between its band's two columns
+                s = self.fb_buf()
+                if not self.accept_op(','):
+                    self.late("Invalid syntax")
+                d = self.fb_buf()
+                a = []
+                for _k in range(2):
+                    if not self.accept_op(','):
+                        self.late("Invalid syntax")
+                    a.append(self.warp_array())
+                o, ra, has = self.warp_opts(5, -1)
+                self.emit('mm_fb_span(%s, %s, %s, %s, %s, %s, %s, %s, %s, %d);'
+                          % (s, d, a[0], a[1], o[0], o[1], o[2], o[3], o[4],
+                             has))
+                return
             self.err("only FRAMEBUFFER CREATE, LAYER, CLOSE, WRITE, COPY, "
-                     "MERGE and WAIT are translated")
+                     "MERGE, WAIT, WARPH, WARPV, AFFINE and SPAN are "
+                     "translated")
         _loadprog = None
         if up in ('LOAD', 'SAVE') and self.is_kw('DATA', 1):
             # LOAD DATA f$, addr      every byte of the file into memory
@@ -7345,14 +7640,22 @@ class Conv(object):
                 if self.is_kw(_kw, 1):
                     _loadprog = _p
                     break
-        if (up == 'SYSTEM' or _loadprog is not None
-                or (up == 'SAVE' and self.is_kw('IMAGE', 1))):
+        # SAVE COMPRESSED IMAGE is SAVE IMAGE (PicoMite 2abbb53: one
+        # command there since SAVE IMAGE compresses when it can)
+        save_cimg = (up == 'SAVE' and self.is_kw('COMPRESSED', 1)
+                     and self.is_kw('IMAGE', 2))
+        # SAVE PNG is saveimage -p (PicoMite ec6fd02: SAVE IMAGE's
+        # arguments, written as an 8-bit RGB PNG)
+        save_png = up == 'SAVE' and self.is_kw('PNG', 1)
+        if (up == 'SYSTEM' or _loadprog is not None or save_cimg
+                or save_png or (up == 'SAVE' and self.is_kw('IMAGE', 1))):
             # SYSTEM prog$ [, arg ...]        run a program and wait
             # SAVE IMAGE f$ [, x, y, w, h]    both are programs
+            # SAVE PNG   f$ [, x, y, w, h]
             # LOAD IMAGE f$ [, x, y]
             # LOAD BMP   f$ [, x, y]          the reference's own synonym
             # LOAD JPG   f$ [, x, y [, mode [, xi, yi [, scale]]]]
-            # LOAD PNG   f$ [, x, y [, transparent [, cutoff]]]
+            # LOAD PNG   f$ [, x, y [, transparent [, cutoff [, xi, yi]]]]
             #
             # An argv, not a command line: nothing to quote and no
             # shell in the middle.  MMBasic has no SYSTEM - it is
@@ -7370,15 +7673,23 @@ class Conv(object):
                 self.i += 1
                 prog = None
             else:
-                self.i += 2
+                self.i += 3 if save_cimg else 2
                 prog = 'saveimage' if up == 'SAVE' else _loadprog
             self.emit('mm_run_begin();')
             if prog is not None:
                 self.emit('mm_run_arg(%s);' % c_string_literal(prog))
+            if save_png:
+                self.emit('mm_run_arg(%s);' % c_string_literal('-p'))
             first = True
             while True:
                 if not first and not self.accept_op(','):
                     break
+                if not first and (self.is_op(',') or self.stmt_end()):
+                    # a blank argument, as MMBasic lets any optional one
+                    # be: the program gets an empty string, which the
+                    # loaders read as "the default"
+                    self.emit('mm_run_arg(%s);' % c_string_literal(''))
+                    continue
                 v = self.expr()
                 if v[1] == TY_S:
                     self.emit('mm_run_arg(%s);' % v[0])
@@ -7628,27 +7939,31 @@ class Conv(object):
                 self.emit('mmi_st_noint();')
                 return
             if self.is_kw('LOADPNG', 1):
-                # SPRITE LOADPNG [#]n, f$ [, transparent [, cutoff]]
+                # SPRITE LOADPNG [#]n, f$ [, transparent [, cutoff
+                #     [, x [, y [, w [, h]]]]]]
                 #
                 # The decoding is /usr/bin/loadpng's, in another
                 # process, and the sprite comes back down a pipe - see
                 # mms_loadpng.  transparent carries MMBasic's sign
                 # trick (-n = substitute n for opaque black) and is
                 # passed through untouched; cutoff defaults to 30 here,
-                # not LOAD PNG's 20, as in the reference.
+                # not LOAD PNG's 20, as in the reference.  x, y, w and h
+                # are the part of the image to load (PicoMite 4d91e6c),
+                # as SPRITE LOADBMP's; any may be left blank.
                 self.i += 2
                 self.accept_op('#')
                 n = self.as_int(self.expr())
                 self.expect_op(',')
                 f = self.as_str(self.expr())
-                t = '0LL'
-                c = '30LL'
-                if self.accept_op(','):
-                    t = self.as_int(self.expr())
-                    if self.accept_op(','):
-                        c = self.as_int(self.expr())
-                self.emit('mms_loadpng(%s, %s, %s, %s);'
-                          % (n, f, t, c))
+                opt = ['0LL', '30LL', '0LL', '0LL', '-1LL', '-1LL']
+                k = 0
+                while k < 6 and self.accept_op(','):
+                    if not self.is_op(',', 0) and not self.stmt_end():
+                        opt[k] = self.as_int(self.expr())
+                    k += 1
+                self.emit('mms_loadpng(%s, %s, %s, %s, %s, %s, %s, %s);'
+                          % (n, f, opt[0], opt[1], opt[2], opt[3], opt[4],
+                             opt[5]))
                 return
             if self.is_kw('LOADBMP', 1):
                 # SPRITE LOADBMP [#]n, f$ [, x [, y [, w [, h]]]]
@@ -7711,9 +8026,12 @@ class Conv(object):
             # BLIT LOAD / LOADBMP [#]n, f$ [, x [, y [, w [, h]]]]
             #                                   a BMP into a buffer
             #
-            # Not translated: RESIZE, and the LCD-only MERGE /
-            # RGB332-only MEMORY332, which do not apply to these screen
-            # modes at all.
+            # BLIT RESIZE s, d, sx, sy, sw, sh, dx, dy, dw, dh [, t]
+            #                                   a rectangle of N/F/L/2/T
+            #                                   stretched onto another
+            #
+            # Not translated: the LCD-only MERGE and RGB332-only
+            # MEMORY332, which do not apply to these screen modes at all.
             self.uses_blit = True
             if self.is_kw('READ', 1):
                 self.i += 2
@@ -7801,7 +8119,25 @@ class Conv(object):
                              args[0], args[1], args[2], args[3], args[4],
                              args[5], blank))
                 return
-            for kw in ('RESIZE', 'MERGE', 'MEMORY332'):
+            if self.is_kw('RESIZE', 1):
+                # the reference's cmd_blit RESIZE (Blit.c, V8.00.00b3):
+                # 19 or 21 arguments, the transparent colour -1 when
+                # left out; the kernel does the pixels (mm_blit_resize)
+                self.i += 2
+                src = self.fb_buf()
+                self.expect_op(',')
+                dst = self.fb_buf()
+                args = []
+                for _ in range(8):
+                    self.expect_op(',')
+                    args.append(self.as_int(self.expr()))
+                blank = '-1LL'
+                if self.accept_op(','):
+                    blank = self.as_int(self.expr())
+                self.emit('mm_blit_resize(%s, %s, %s, %s, %s, %s, %s, %s, '
+                          '%s, %s, %s);' % tuple([src, dst] + args + [blank]))
+                return
+            for kw in ('MERGE', 'MEMORY332'):
                 if self.is_kw(kw, 1):
                     self.err('BLIT %s is not translated' % kw)
             self.i += 1
@@ -8011,18 +8347,50 @@ class Conv(object):
                     self.emit('mmp_modfile(%s, 0);' % v[0])
                 return
             if self.is_kw('MODSAMPLE', 1):
-                # PLAY MODSAMPLE sample, channel [, volume] - a
-                # request to the RUNNING player to mix a sample the
-                # file already holds over the music.
+                # PLAY MODSAMPLE sample, channel [, volume] [, rate]
+                # [, pan] [, LOOP] - a request to the RUNNING player to
+                # mix a sample the file already holds over the music;
+                # CHANGE channel [, volume] [, rate] [, pan] and STOP
+                # [channel], as V8.00.00b2's ModSampleCommand.  Any
+                # argument after the channel may be left empty, and
+                # LOOP may end the list after any of them.
                 self.uses_playd = True
                 self.i += 2
-                sm = self.as_int(self.expr())
-                self.expect_op(',')
+                if self.is_kw('STOP'):
+                    self.i += 1
+                    ch = '0LL'
+                    if not self.stmt_end():
+                        ch = self.as_int(self.expr())
+                    self.emit('mmp_modstop(%s);' % ch)
+                    return
+                change = self.is_kw('CHANGE')
+                if change:
+                    self.i += 1
+                else:
+                    sm = self.as_int(self.expr())
+                    self.expect_op(',')
                 ch = self.as_int(self.expr())
-                vol = '64LL'
-                if self.accept_op(','):
-                    vol = self.as_int(self.expr())
-                self.emit('mmp_modsample(%s, %s, %s);' % (sm, ch, vol))
+                v = ['64LL', '16000LL', '0LL']
+                has = 0
+                loop = 0
+                k = 0
+                while self.accept_op(','):
+                    if not change and self.is_kw('LOOP'):
+                        self.i += 1
+                        loop = 1
+                        break
+                    if k == 3:
+                        self.err('PLAY MODSAMPLE has too many arguments')
+                    if not (self.is_op(',') or self.stmt_end()):
+                        v[k] = self.as_int(self.expr())
+                        has |= 1 << k
+                    k += 1
+                if change:
+                    self.emit('mmp_modchange(%s, %s, %s, %s, %d);'
+                              % (ch, v[0], v[1], v[2], has))
+                else:
+                    self.emit('mmp_modsample(%s, %s, %s, %s, %s, %d);'
+                              % (sm, ch, v[0], v[1], v[2], loop))
                 return
             # MP3, WAV and FLAC are the same statement with a different
             # program behind it: each spawns a one-shot player that holds
@@ -8984,6 +9352,10 @@ class Conv(object):
                           % (self.as_int(x1), self.as_int(y1),
                              self.as_int(x2), self.as_int(y2), wid, col))
             return
+        if up == 'THREAD':
+            self.i += 1
+            self.do_thread()
+            return
         if up == 'PAUSE':
             # mm_wait, not mm_pause, for a program with an interrupt or
             # a PULSE to service: it is the same wait cut into slices
@@ -9049,9 +9421,18 @@ class Conv(object):
             v = self.expr()
             if up == 'TIMER':
                 self.emit('mm_timer_set(%s);' % self.as_flt(v))
+            elif up == 'TIME$' and v[1] != TY_S:
+                # TIME$ = n moves the time of day by n seconds and keeps
+                # the date: cmd_time's numeric form, in PicoMite's manual
+                # since 4a506b0.  TIME$ = 0 syncs to an external pulse.
+                self.uses_datetime = True
+                self.emit('mm_move_time(%s);' % self.as_int(v))
             elif v[1] != TY_S:
                 self.err("%s = needs a string" % up)
             else:
+                # the setters are in mmb_datetime.h too: a program that
+                # set the clock and never read it did not compile
+                self.uses_datetime = True
                 self.emit('mm_set_%s(%s);'
                           % ('date' if up == 'DATE$' else 'time', v[0]))
             return
@@ -9300,6 +9681,168 @@ class Conv(object):
 
         self.err("LONGSTRING %s is not supported" % t[1])
 
+    # -- THREAD (MMBasic V8's threads) ----------------------------------
+    #
+    # The runtime is mmb_thread.c and the program's half mmb_thread.h;
+    # PLAN-threads.md is the design.  A program that names THREAD gets
+    # the poll sites (where the threads take turns) and the serviced
+    # waits, as one that arms an interrupt does.
+    def thread_solo(self):
+        """ERASE, REDIM and CLEAR: refused while a thread runs, which may
+        hold the address of the data in the middle of a statement."""
+        if self.uses_threads:
+            self.emit('mm_thr_solo();')
+
+    def thread_limit(self):
+        """THREAD LOCK's and THREAD WAIT's time limit: (given, ms)."""
+        if self.accept_op(','):
+            return ('1', self.as_flt(self.expr()))
+        return ('0', '0.0')
+
+    def do_thread(self):
+        self.uses_threads = True
+        self.uses_interrupts = True
+        self.uses_wait = True
+        if self.accept_kw('START'):
+            self.thread_start()
+            return
+        for kw, fn in (('YIELD', 'mm_thr_yield'), ('EXIT', 'mm_thr_exit'),
+                       ('HOLD', 'mm_thr_hold'),
+                       ('RELEASE', 'mm_thr_release'),
+                       ('LIST', 'mm_thr_list')):
+            if self.accept_kw(kw):
+                self.emit('%s();' % fn)
+                return
+        for kw, fn in (('STOP', 'mm_thr_stop'), ('PAUSE', 'mm_thr_pause'),
+                       ('RESUME', 'mm_thr_resume'),
+                       ('SLICE', 'mm_thr_slice'),
+                       ('UNLOCK', 'mm_thr_unlock')):
+            if self.accept_kw(kw):
+                self.emit('%s(%s);' % (fn, self.as_int(self.expr())))
+                return
+        if self.accept_kw('PRIORITY'):
+            n = self.as_int(self.expr())
+            self.expect_op(',')
+            pr = self.as_int(self.expr())
+            self.emit('mm_thr_priority(%s, %s);' % (n, pr))
+            return
+        if self.accept_kw('SIZE'):
+            # THREAD SIZE kb [, locals [, nest]], any of them blank
+            vals = []
+            given = False
+            while True:
+                if self.is_op(',') or self.stmt_end():
+                    vals.append('-1LL')
+                else:
+                    vals.append(self.as_int(self.expr()))
+                    given = True
+                if not self.accept_op(','):
+                    break
+            if not given or len(vals) > 3:
+                self.err("syntax error")
+            while len(vals) < 3:
+                vals.append('-1LL')
+            self.emit('mm_thr_size(%s);' % ', '.join(vals))
+            return
+        if self.accept_kw('LOCK'):
+            k = self.as_int(self.expr())
+            has, ms = self.thread_limit()
+            self.emit('mmth_lock(%s, %s, %s);' % (k, has, ms))
+            return
+        if self.accept_kw('WAIT'):
+            kind = 'MM_THR_THREAD'
+            if self.accept_kw('FLAG'):
+                kind = 'MM_THR_FLAG'
+                self.uses_misc = True       # FLAG()'s word
+            k = self.as_int(self.expr())
+            has, ms = self.thread_limit()
+            self.emit('(void)mmth_wait(%s, %s, %s, %s);'
+                      % (kind, k, has, ms))
+            return
+        self.err("syntax error")
+
+    def thread_start(self):
+        """THREAD START n [SIZE kb] [LOCALS m] [NEST d] [PRIORITY p],
+        sub [, argument ...].  The arguments are evaluated here and
+        handed to the runtime by value; the thread's entry, written after
+        the routines, takes them back and calls the SUB as a call
+        statement would.  A global array goes by reference, named in the
+        entry itself."""
+        n = self.as_int(self.expr())
+        opt = {}
+        while not self.is_op(','):
+            t = self.peek()
+            w = t[2] if t is not None and t[0] == T_ID else None
+            if w not in ('SIZE', 'LOCALS', 'NEST', 'PRIORITY') or w in opt:
+                self.err("syntax error")
+            self.i += 1
+            opt[w] = self.as_int(self.expr())
+        self.expect_op(',')
+        t = self.nxt()
+        if t[0] != T_ID:
+            self.err("expected the name of a SUB")
+        canon, sfx = split_suffix(t[1])
+        r = self.routines.get(canon)
+        if r is None or r.is_func or sfx is not None:
+            self.late("%s is not a SUB" % t[1].upper())
+        args = []
+        while self.accept_op(','):
+            if self.is_op(',') or self.stmt_end():
+                args.append(None)
+            else:
+                args.append(self.arg_item())
+        if len(args) > 16:
+            self.late("Too many arguments for a thread")
+        if len(args) > len(r.params):
+            self.err("too many arguments to '%s'" % r.name)
+        pre = []
+        ent = []
+        v = 0
+        for k, p in enumerate(r.params):
+            a = args[k] if k < len(args) else None
+            if a is None:
+                ent.append(None)
+                continue
+            if p.stype is not None or (a[0] in ('var', 'elem')
+                                       and a[1].stype is not None):
+                self.late("Invalid argument for a thread")
+            if p.is_array:
+                if a[0] != 'array':
+                    self.err("'%s' expects a whole array here" % r.name)
+                if a[1].is_param or a[1].declared_in != '':
+                    self.late("Only a global array can be passed to a "
+                              "thread")
+                ent.append(a)
+                continue
+            if a[0] == 'array':
+                self.err("unexpected array argument")
+            if a[0] == 'var':
+                val = (a[1].acc, a[1].ty)
+            else:
+                val = a[2]
+            if p.ty == TY_S:
+                pre.append('mm_thr_args(%s);' % self.as_str(val))
+                ent.append(('val', None, ('mm_thr_gets(%d)' % v, TY_S)))
+            elif p.ty == TY_I:
+                pre.append('mm_thr_argi(%s);' % self.as_int(val))
+                ent.append(('val', None, ('mm_thr_geti(%d)' % v, TY_I)))
+            else:
+                pre.append('mm_thr_argf(%s);' % self.as_flt(val))
+                ent.append(('val', None, ('mm_thr_getf(%d)' % v, TY_F)))
+            v += 1
+        text, _ = self.emit_call(r, ent)
+        name = '__mm_thr_%d' % len(self.thr_entries)
+        if self.mode == 'emit':
+            self.thr_entries.append((name, text))
+        self.emit('mm_thr_new(%s, %s, %s);'
+                  % (n, opt.get('SIZE', '-1LL'), opt.get('PRIORITY', '-1LL')))
+        if 'LOCALS' in opt or 'NEST' in opt:
+            self.emit('mm_thr_size(-1LL, %s, %s);'
+                      % (opt.get('LOCALS', '-1LL'), opt.get('NEST', '-1LL')))
+        for ln in pre:
+            self.emit(ln)
+        self.emit('mmth_go(%s);' % name)
+
     # -- GOSUB / RETURN ------------------------------------------------------
     def gosub_key(self):
         return self.cur.name if self.cur else ''
@@ -9415,8 +9958,8 @@ class Conv(object):
 
     def d3_each(self, fn, pre):
         """n [, n ...] as one statement.  Each call answers 1 to end it
-        there, as an error, or HIDE's early return, ends cmd_3D's loop
-        over them."""
+        there, as an error ends cmd_3D's loop over them.  HIDE skips an
+        object already hidden and goes on (PicoMite #132)."""
         calls = []
         while True:
             calls.append('%s(%s%s)' % (fn, pre, self.as_int(self.expr())))
@@ -9533,6 +10076,7 @@ class Conv(object):
 
     def do_tilemap(self):
         # TILEMAP CREATE label, id, slot, tw, th, tpr, cols, rows
+        # TILEMAP LOAD file$, id, slot, tw, th, tpr
         # TILEMAP ATTR label, id, n
         # TILEMAP DESTROY id
         # TILEMAP SET id, col, row, tile
@@ -9565,6 +10109,18 @@ class Conv(object):
             a = self.int_args(7)
             self.emit('mmt_create(%d, %s, %s, %s, %s, %s, %s, %s);'
                       % (at, a[0], a[1], a[2], a[3], a[4], a[5], a[6]))
+            return
+        if self.is_kw('LOAD', 1):
+            # TILEMAP LOAD file$, id, slot, tw, th, tpr (PicoMite
+            # dba7552): CREATE with the map from a text file
+            self.i += 2
+            v = self.expr()
+            if v[1] != TY_S:
+                self.err('TILEMAP LOAD wants a file name')
+            self.expect_op(',')
+            a = self.int_args(5)
+            self.emit('mmt_load(%s, %s, %s, %s, %s, %s);'
+                      % (v[0], a[0], a[1], a[2], a[3], a[4]))
             return
         if self.is_kw('ATTR', 1):
             self.i += 2
@@ -9651,21 +10207,39 @@ class Conv(object):
         if self.stmt_end():
             self.emit('mm_restore(0);')
             return
-        t = self.nxt()
-        if t[0] == T_NUM and t[2] == 'I':
+        # One token to the end of the statement: a line number, or a
+        # name that is a label first and a variable second (cmd_restore,
+        # PicoMite #103) - resolved here, as before.
+        t = self.peek()
+        self.i += 1
+        single = self.stmt_end()
+        self.i -= 1
+        canon = None
+        if single and t[0] == T_NUM and t[2] == 'I':
             canon = t[1]
-        elif t[0] == T_ID:
+        elif single and t[0] == T_ID:
             canon = split_suffix(t[1])[0]
-        else:
-            self.err("RESTORE needs a label or line number")
-        if canon not in self.data_at:
-            # a bare name that is a variable is evaluated for the label
-            # (cmd_restore, issue #103), which is not translated
-            if t[0] == T_ID and self.lookup(canon) is not None:
-                self.err("unknown label '%s' in RESTORE" % t[1])
-            self.missing_target(canon, 'RESTORE', t[1])
+            if canon not in self.data_at and self.lookup(canon) is not None:
+                canon = None            # a variable: the expression below
+        if canon is not None:
+            self.i += 1
+            if canon not in self.data_at:
+                self.missing_target(canon, 'RESTORE', t[1])
+                return
+            self.emit('mm_restore(%d);' % self.data_at[canon])
             return
-        self.emit('mm_restore(%d);' % self.data_at[canon])
+        # Anything else is an expression, evaluated when the statement
+        # runs: a string names a label, a number a line - RESTORE l$,
+        # RESTORE CHOICE(n = 1, "one", "two"), RESTORE b + 20.  The
+        # program carries a table of its labels for it.
+        v = self.expr()
+        self.uses_restore_expr = True
+        if v[1] == TY_S:
+            self.emit('mm_restore_name(%s, __mmb_rtab_k, __mmb_rtab_at);'
+                      % v[0])
+        else:
+            self.emit('mm_restore_line(%s, __mmb_rtab_k, __mmb_rtab_at);'
+                      % self.as_int(v))
 
     # -- SORT ---------------------------------------------------------------
     def do_sort(self):
@@ -10003,11 +10577,18 @@ class Conv(object):
             val = self.expr()
             self.expect_op(',')
             dst = self.arrayref()
-            if src.ty != dst.ty:
+            if src.ty != dst.ty and TY_S in (src.ty, dst.ty):
                 self.err("%s needs both arrays to be the same type" % op)
             sptr, scnt = self.array_flat(src)
             dptr, dcnt = self.array_flat(dst)
             self.uses_array = True
+            if src.ty != dst.ty:
+                # a float array into an integer one or the other way:
+                # MMBasic takes any mix (array_add, cmd_math SCALE)
+                self.emit('mm_arr_%s_%s(%s, %s, %s, %s, %s);'
+                          % (op.lower(), 'fi' if src.ty == TY_F else 'if',
+                             sptr, scnt, self.as_flt(val), dptr, dcnt))
+                return
             if src.ty == TY_S:
                 if op == 'SCALE':
                     self.err("SCALE does not apply to a string array")
@@ -10026,6 +10607,30 @@ class Conv(object):
                 conv = self.as_flt
             self.emit('%s(%s, %s, %s, %s, %s);'
                       % (fn, sptr, scnt, conv(val), dptr, dcnt))
+            return
+        if op == 'CLAMP':
+            # MATH CLAMP in(), lo, hi, out() - every element limited to
+            # lo..hi, any mix of integer and float (cmd_math CLAMP, MATH
+            # only).  The limits are evaluated before the out() array,
+            # as the reference's getnumber calls are.
+            if not is_math:
+                self.err("CLAMP is a MATH sub-command, not an ARRAY one")
+            src = self.arrayref()
+            self.expect_op(',')
+            lo = self.expr()
+            self.expect_op(',')
+            hi = self.expr()
+            self.expect_op(',')
+            dst = self.arrayref()
+            if TY_S in (src.ty, dst.ty):
+                self.err("CLAMP does not apply to a string array")
+            sptr, scnt = self.array_flat(src)
+            dptr, dcnt = self.array_flat(dst)
+            self.uses_array = True
+            self.emit('mm_arr_clamp(%s, %d, %s, %s, %s, %s, %d, %s);'
+                      % (sptr, 1 if src.ty == TY_I else 0, scnt,
+                         self.as_flt(lo), self.as_flt(hi), dptr,
+                         1 if dst.ty == TY_I else 0, dcnt))
             return
         if op == 'POWER':
             # MATH POWER a(), n, b()  - b(i) = a(i) ^ n
@@ -10447,11 +11052,34 @@ class Conv(object):
 
     # -- files ------------------------------------------------------------
     def do_open(self):
+        t0 = self.peek()
+        lit = t0[1] if (t0 is not None and t0[0] == T_STR
+                        and self.is_kw('AS', 1)) else None
         name = self.expr()
         if name[1] != TY_S:
             self.err("OPEN needs a file name string")
         if not self.accept_kw('FOR'):
-            self.err("serial ports (OPEN comspec$ AS #n) are not supported")
+            # OPEN comspec$ AS #n - a serial port (Serial.c SerialOpen):
+            # "port:baud,buffer,interrupt,level,options".  The interrupt
+            # is a SUB named inside the string, so it can be armed only
+            # when the string is written out here; the runtime refuses
+            # one in a spec it is given otherwise.
+            if not self.accept_kw('AS'):
+                self.err("OPEN comspec$ AS #n")
+            if self.is_kw('GPS'):
+                self.err("OPEN comspec$ AS GPS is not translated")
+            fn = self.channel()
+            handler = None
+            if lit is not None:
+                nm = com_interrupt(lit)
+                if nm:
+                    handler = self.handler_named(nm)
+            self.emit('mm_open_com(%s, %s, %d);'
+                      % (name[0], fn, 1 if lit is not None else 0))
+            if handler is not None:
+                self.uses_interrupts = True
+                self.emit('mmi_com_int(%s, %s);' % (fn, handler))
+            return
         t = self.nxt()
         if t[0] != T_ID or t[2] not in ('INPUT', 'OUTPUT', 'APPEND', 'RANDOM'):
             self.err("OPEN mode must be INPUT, OUTPUT, APPEND or RANDOM")
@@ -10871,11 +11499,10 @@ class Conv(object):
             self.member_written(res[1])
             self.emit('mm_ssetm(%s, %d, %s);' % (res[1], res[2], v[0]))
             return
-        # a whole nested structure: the firmware memcpy's the OUTER
-        # type's size here and overruns - refused, not reproduced
-        self.err("assigning a whole structure into a member is not "
-                 "supported (the firmware overruns memory here); "
-                 "assign the member's own members instead")
+        # a whole nested structure: copied at the member's own TYPE,
+        # as the firmware has since 9749c83 (it memcpy'd the outer
+        # type's size before, and overran)
+        self.assign_struct(res[1], res[2])
 
     def assign_struct(self, target, tyname):
         """target = <struct lvalue> - whole-structure copy."""
@@ -10884,10 +11511,7 @@ class Conv(object):
         if not isinstance(ty, tuple):
             self.err("a structure can only be assigned a structure of "
                      "the same TYPE")
-        if ty[0] == 'TM':
-            self.err("assigning a whole structure from a nested member "
-                     "is not supported (the firmware over-reads "
-                     "memory here)")
+        # a nested member is read at its own TYPE too (9749c83)
         if ty[1] != tyname:
             self.err("structure types must match (TYPE '%s' vs '%s')"
                      % (tyname, ty[1]))
@@ -11085,12 +11709,13 @@ class Conv(object):
         self.emit('}')
 
     def inline_statements(self):
-        # A block opened and closed on the line (IF x THEN FOR i = 1 TO 3 :
-        # ... : NEXT i, or a DO ... LOOP) is the interpreter's as much as any
-        # statement, so only a block still open at the line's end is refused
-        # (a user's Life program, 10 Nov 2026: refused at its FOR, before the
-        # NEXT that closes it).  A failure inside drops the blocks it opened:
-        # left behind, the FOR's block swallowed the rest of the program.
+        # A block may open and close on the same line -
+        # `If k Then For n = 1 To 3 : Print n; : Next n` - so the depth
+        # is judged once the line's statements are done, not after each
+        # one.  Whatever happens inside, the blocks this line opened go
+        # with it: left on the stack, the next END SUB closed the FOR
+        # instead of the SUB and the error named the last SUB in the
+        # file (#44).
         depth = len(self.blocks)
         self.inline += 1
         try:
@@ -12065,6 +12690,21 @@ class Conv(object):
             return '-1'
         self.err("SETPIN's last argument is PULLUP or PULLDOWN")
 
+    def handler_named(self, name):
+        """int_handler's checks on a name given as text - a serial
+        port's interrupt, written inside its spec string."""
+        canon, _ = split_suffix(name)
+        r = self.routines.get(canon)
+        if r is None:
+            self.err("no SUB called '%s' to handle the interrupt" % name)
+        if r.is_func:
+            self.err("'%s' is a FUNCTION; an interrupt handler must be "
+                     "a SUB" % name)
+        if r.params:
+            self.err("interrupt handler '%s' must take no parameters"
+                     % name)
+        return r.cname
+
     def int_handler(self):
         """Resolve an interrupt target to the C function that is it.
 
@@ -12723,6 +13363,9 @@ class Conv(object):
         for w in self.warnings:
             wr(' * warning: ' + w + '\n')
         wr(' */\n\n')
+        if self.uses_threads:
+            # ahead of every header: mmb_int.h's poll takes the turns
+            wr('#define MM_THREADS 1\n')
         wr('#include "mmb_runtime.h"\n')
         # The geometry primitives are static functions in headers, so
         # they land in the program rather than in bcrun - one header
@@ -12872,6 +13515,10 @@ class Conv(object):
             self.uses_wait = True
         if self.uses_wait:
             wr('#include "mmb_wait.h"\n')
+        # After mmb_wait.h, mmb_int.h, mmb_data.h and mmb_misc.h, which
+        # it finds by their include guards.
+        if self.uses_threads:
+            wr('#include "mmb_thread.h"\n')
         # AFTER mmb_wait.h, and that ordering is load-bearing: TEMPR
         # uses the serviced wait when the program has one, which it
         # detects by that header's guard.
@@ -12991,11 +13638,22 @@ class Conv(object):
                 for kind, f, i, sv in self.data:
                     wr('    %s,\n' % sv)
                 wr('};\n')
-        if self.uses_fbt:
-            wr('\n/* FRAMEBUFFER LAYER\'s transparent colour: the merge\n')
-            wr(' * default when MERGE names none (transparentlow/high\n')
-            wr(' * in the firmware) */\n')
-            wr('static int __mm_fbt = 0;\n')
+        if self.uses_restore_expr:
+            # every label and line number, and the DATA index RESTORE
+            # takes it to: mm_restore_name/_line look a run-time key up
+            # here (PicoMite #103).  In index order, then by name, so
+            # mmbc writes the same table.
+            wr('\n/* ---- RESTORE expr: labels and the DATA index of each'
+               ' ---- */\n')
+            keys = sorted(self.data_at.items(), key=lambda kv: (kv[1], kv[0]))
+            wr('static const char *const __mmb_rtab_k[] = {\n')
+            for name, at in keys:
+                wr('    "%s",\n' % name)
+            wr('    0\n};\n')
+            wr('static const int __mmb_rtab_at[] = {\n')
+            for name, at in keys:
+                wr('    %d,\n' % at)
+            wr('    0\n};\n')
         if self.uses_onerror:
             wr('\n/* ---- ON ERROR state, read by the guards below ---- *\n')
             wr(' * [0] is the poison: an error has been recorded and the\n')
@@ -13065,7 +13723,9 @@ class Conv(object):
                '    if (c == \'N\') return 0;\n'
                '    if (c == \'F\') return 1;\n'
                '    if (c == \'L\') return 2;\n'
-               '    mm_error("expected N, F or L");\n'
+               '    if (c == \'2\') return 3;\n'
+               '    if (c == \'T\') return 4;\n'
+               '    mm_error("expected N, F, L, 2 or T");\n'
                '    return 0;\n'
                '}\n')
         wr('\n/* ---- forward declarations ---- */\n')
@@ -13077,6 +13737,8 @@ class Conv(object):
             wr(self.signature(self.routines[nm]) + ';\n')
         for d in self.call_disp:
             wr(self.calld_head(d) + ';\n')
+        for nm, _ in self.thr_entries:
+            wr('static void %s(void);\n' % nm)
         if self.uses_clear:
             wr('\nstatic void __mmb_clear(void)\n{\n')
             names = list(self.globals.keys())
@@ -13140,6 +13802,10 @@ class Conv(object):
                 elif d['is_func']:
                     wr('    return 0;\n')
                 wr('}\n')
+        if self.thr_entries:
+            wr('\n/* ---- THREAD START: each one\'s entry ---- */\n')
+            for nm, call in self.thr_entries:
+                wr('\nstatic void %s(void)\n{\n    %s;\n}\n' % (nm, call))
         wr('\n/* ---- main program ---- */\n')
         # MAIN TAKES NO ARGUMENTS IN THE FCC BUILD.
         #
@@ -13184,6 +13850,8 @@ class Conv(object):
                   '__mmb_data_i' if self.data_has_i else '0',
                   '__mmb_data_s' if self.data_has_s else '0',
                   len(self.data)))
+        if self.uses_threads:
+            wr('    mmth_init();\n')
         for ln in self.out_main:
             wr(ln + '\n')
         # running off the end is an END too, and runs SUB MM.END
@@ -13290,32 +13958,249 @@ def read_source(inpath):
     return io.StringIO(out.decode('ascii'), newline=None).readlines()
 
 
-def include_splice(lines, inpath):
-    """#INCLUDE "file": its lines in the #INCLUDE's place, as the
-    firmware's loader puts them (FileIO.c importfile), beside the source;
-    in a #COMMENT block it does not count, and an included file has no
-    #INCLUDEs of its own ("Can't import from an import").  A file that
-    cannot be read keeps its line, for pass_fonts' message.  Message line
-    numbers are then the program's with its files in place."""
+LOADER_MAXDEFINES = 16          # the firmware's MAXDEFINES
+LOADER_DEFLEN = 32              # sizeof(dlist[0].from) and .to
+
+
+def loader_collapse(s):
+    """The CMM2 loader's blanks (FileIO.c FileLoadCMM2Program): none at
+    the start, and outside quotes one blank after a blank or a colon
+    where there were several, or none after a colon."""
     out = []
-    ignore = False
-    for ln in lines:
-        sq = loader_squash(ln)
-        if sq.startswith('#COMMENT END'):
-            ignore = False
-        elif sq.startswith('#COMMENT START'):
-            ignore = True
-        if ignore or not sq.startswith('#INCLUDE'):
-            out.append(ln)
+    i = 0
+    n = len(s)
+    q = False
+    while i < n and s[i] == ' ':
+        i += 1
+    while i < n:
+        c = s[i]
+        if c == '"':
+            q = not q
+        out.append(c)
+        i += 1
+        if not q and c in ' :':
+            while i < n and s[i] == ' ':
+                i += 1
+    return ''.join(out)
+
+
+def loader_nameend(c):
+    """isnameend: a name character, or a type suffix ('' the end)."""
+    return c != '' and (loader_namechar(c) or c in '$!%')
+
+
+def loader_replace(line, needle, repl):
+    """STR_REPLACE (MMBasic.c) as the loader's massage() calls it: every
+    occurrence of needle, matched regardless of case and only as a whole
+    word - not after a name character, not before a name character or a
+    type suffix - becomes repl, except in quotes and in the comment after
+    a '.  A line that is a REM statement is left alone, and an occurrence
+    that is not a whole word is kept as it is."""
+    k = 0
+    while k < len(line) and line[k] == ' ':
+        k += 1
+    if line[k:k + 3].upper() == 'REM' and \
+            not loader_namechar(ascii_upper(line[k + 3:k + 4])):
+        return line
+    vis = []
+    comment = ''
+    q = False
+    for idx, c in enumerate(line):
+        if c == '"':
+            q = not q
+            vis.append(c)
             continue
-        q = ln.split('"')
-        cut = max(inpath.rfind('/'), inpath.rfind('\\'))
-        path = inpath[:cut + 1] + q[1] if len(q) > 2 else ''
+        if not q and c == "'":
+            comment = line[idx:]
+            break
+        # a quoted character is hidden from the search, as the firmware
+        # hides it by setting its top bit
+        vis.append(chr(ord(c) | 0x80) if q else c)
+    t = ''.join(vis)
+    tu = ''.join(ascii_upper(c) for c in t)
+    n = len(needle)
+    out = []
+    pos = 0
+    while True:
+        at = tu.find(needle, pos)
+        if at < 0:
+            out.append(t[pos:])
+            break
+        out.append(t[pos:at])
+        if (at == 0 or not loader_namechar(tu[at - 1])) and \
+                not loader_nameend(tu[at + n:at + n + 1]):
+            out.append(repl)
+        else:
+            out.append(t[at:at + n])
+        pos = at + n
+    return ''.join(chr(ord(c) & 0x7F) for c in ''.join(out)) + comment
+
+
+def loader_strings(rest, count):
+    """count string literals separated by commas, and nothing after them
+    but blanks or a ' comment: their contents, or None."""
+    got = []
+    i = 0
+    n = len(rest)
+    for k in range(count):
+        while i < n and rest[i] == ' ':
+            i += 1
+        if k:
+            if i >= n or rest[i] != ',':
+                return None
+            i += 1
+            while i < n and rest[i] == ' ':
+                i += 1
+        if i >= n or rest[i] != '"':
+            return None
+        j = rest.find('"', i + 1)
+        if j < 0:
+            return None
+        got.append(rest[i + 1:j])
+        i = j + 1
+    while i < n and rest[i] == ' ':
+        i += 1
+    if i < n and rest[i] != "'":
+        return None
+    return got
+
+
+def loader_directives(lines, inpath, cmm2=False):
+    """#INCLUDE and #DEFINE, as the CMM2 loader has them (FileIO.c
+    FileLoadCMM2Program and importfile), before any pass sees the lines.
+
+    #INCLUDE "file" puts the file's lines in place of the statement - the
+    #INCLUDE line stays, and pass_fonts blanks it as it blanks every '#'
+    line.  The name gets ".inc" when it has no extension and must then end
+    in .inc; a name not from the root is beside the program.  An included
+    file cannot include another.
+
+    #DEFINE "from", "to" changes every later line, in this file and in
+    those it includes after it: each from, as a whole word in any case
+    and not in quotes or a comment, becomes to in capitals - the
+    firmware's massage(), the latest #DEFINE first.  The firmware matches
+    on the line with its blanks collapsed, so that is what is matched
+    here; a line no #DEFINE changes is left exactly as it was.
+
+    Inside #COMMENT START ... #COMMENT END neither does anything.  The
+    arguments are string literals here (the firmware evaluates them).
+    Returns (lines, errors)."""
+    cut = max(inpath.rfind('/'), inpath.rfind('\\'))
+    here = inpath[:cut + 1]
+    defs = []
+    out = []
+    errs = []
+
+    def directive(ln, inc):
+        sq = loader_squash(ln)
+        if not sq.startswith('#'):
+            return False
+        w = sq[1:]
+        wd = w[1:] if w[:1] == ' ' else w
+        if wd.startswith('DEFINE') and not loader_namechar(wd[6:7]):
+            raw = ln.strip()
+            k = raw.upper().find('DEFINE') + 6
+            got = loader_strings(raw[k:], 2)
+            if got is None:
+                errs.append("line %d: #DEFINE wants two strings"
+                            % (len(out) + 1))
+            elif len(defs) >= LOADER_MAXDEFINES:
+                errs.append("line %d: Too many #DEFINE statements"
+                            % (len(out) + 1))
+            elif len(got[0]) >= LOADER_DEFLEN or \
+                    len(got[1]) >= LOADER_DEFLEN:
+                errs.append("line %d: #DEFINE string too long"
+                            % (len(out) + 1))
+            elif got[0] != '':
+                defs.append((''.join(ascii_upper(c) for c in got[0]),
+                             ''.join(ascii_upper(c) for c in got[1])))
+            return True
+        if not w.startswith('INCLUDE'):
+            return True
+        if inc:
+            errs.append("line %d: Can't import from an import"
+                        % (len(out) + 1))
+            return True
+        raw = ln.strip()
+        got = loader_strings(raw[raw.upper().find('INCLUDE') + 7:], 1)
+        if got is None:
+            errs.append("line %d: #INCLUDE wants a file name in quotes"
+                        % (len(out) + 1))
+            return True
+        name = got[0]
+        last = max(name.rfind('/'), name.rfind('\\'))
+        if '.' not in name[last + 1:]:
+            name += '.inc'
+        if name[-4:].lower() != '.inc':
+            errs.append("line %d: #INCLUDE: must be a .inc file"
+                        % (len(out) + 1))
+            return True
+        if name[1:2] == ':':
+            if not cmm2:        # (the CMM2's has its drives: importfile)
+                errs.append("line %d: #INCLUDE with a drive is not "
+                            "translated" % (len(out) + 1))
+                return True
+        elif name[:1] not in ('/', '\\'):
+            name = here + name
         try:
-            out += read_source(path)
-        except (IOError, OSError):
-            out.append(ln)
-    return out
+            inc_lines = read_source(name)
+        except (OSError, IOError):
+            errs.append("line %d: #INCLUDE: cannot read %s"
+                        % (len(out) + 1, name))
+            return True
+        if inc_lines and not inc_lines[-1].endswith('\n'):
+            inc_lines[-1] += '\n'
+        out.append(ln)
+        walk(inc_lines, True)
+        return None
+
+    def walk(src, inc):
+        ignore = False
+        for ln in src:
+            sq = loader_squash(ln)
+            if ignore:
+                if sq.startswith('#COMMENT END'):
+                    ignore = False
+                out.append(ln)
+                continue
+            if sq.startswith('#COMMENT START'):
+                ignore = True
+            d = directive(ln, inc)
+            if d is None:
+                continue        # the #INCLUDE, and the file after it
+            if d or not defs:
+                out.append(ln)
+                continue
+            nl = '\n' if ln.endswith('\n') else ''
+            body = ln[:len(ln) - len(nl)]
+            flat = loader_collapse(body)
+            new = flat
+            for frm, to in reversed(defs):
+                new = loader_replace(new, frm, to)
+            out.append(new + nl if new != flat else ln)
+
+    walk(lines, False)
+    return out, errs
+
+
+COM_OPTIONS = ('EVEN', 'ODD', 'INV', 'DE', 'OC', '9BIT', 'S2', '7BIT')
+
+
+def com_interrupt(spec):
+    """The interrupt a serial port's spec names, or None: its fields
+    after the port name, split at commas, the options taken off the end
+    as SerialOpen takes them (five rounds), the fourth field."""
+    k = spec.find(':')
+    if k < 0:
+        return None
+    f = [x.strip() for x in spec[k + 1:].split(',')]
+    for _ in range(5):
+        for o in COM_OPTIONS:
+            if f and ''.join(ascii_upper(c) for c in f[-1]) == o:
+                f.pop()
+    if len(f) >= 3 and f[2]:
+        return f[2]
+    return None
 
 
 def library_splice(lines, inpath):
@@ -13405,13 +14290,15 @@ def library_splice(lines, inpath):
 
 def convert(inpath, outpath=None, report=False, lenient=True, fcc=False,
             cmm2=False):
-    lines = include_splice(read_source(inpath), inpath)
+    lines = read_source(inpath)
+    lines, direrrs = loader_directives(lines, inpath, cmm2)
     lines, nprog, liberr = library_splice(lines, inpath)
 
     conv = Conv(lines, inpath)
     # the library's lines, after the program's, are walked first
     conv.order = list(range(nprog, len(lines))) + list(range(nprog))
     conv.nprog = nprog
+    conv.errors.extend(direrrs)
     if liberr is not None:
         conv.errors.append(liberr)
     conv.lenient = lenient

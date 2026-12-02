@@ -1,6 +1,3 @@
-' A FOR ... NEXT or a DO ... LOOP opened and closed inside a single-line IF
-' (a user's Life program, 10 Nov 2026: refused at the FOR, before the NEXT
-' that closes it, and the block left open made the last SUB "unterminated")
 Dim integer n, k, s
 k = 1
 If k = 1 Then For n = 1 To 3 : Print n; : Next n : Print

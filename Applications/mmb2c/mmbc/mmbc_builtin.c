@@ -637,6 +637,15 @@ struct val emit_builtin(const char *up, struct val *args, int nargs)
 
         return mkval(sfmt("%s(%s, %s)", cf, a0, w), TY_S);
     }
+    if (strcmp(up, "BASE$") == 0) {
+        /* BASE$(base, n [, digits]) (PicoMite b2ded8c): HEX$ in any
+           base from 2 to 36 */
+        const char *w = (nargs > 2) ? n(2) : "0";
+        const char *a0 = n(0);
+        const char *a1 = n(1);
+
+        return mkval(sfmt("mm_base_s(%s, %s, %s)", a0, a1, w), TY_S);
+    }
     if (strcmp(up, "UCASE$") == 0)
         return mkval(sfmt("mm_ucase(%s)", s(0)), TY_S);
     if (strcmp(up, "LCASE$") == 0)
@@ -1310,12 +1319,12 @@ struct val builtin_raw(const char *up)
            mmb_sprite.h.  The letters become the reference's own t
            codes; V and D return floats (a bearing in radians and a
            centre distance), everything else integers.  SPRITE(B...)
-           is the bounds-analysis machinery and is not translated. */
+           is the background collision, mms_spriteb. */
         static const struct { const char *nm; int code; } sels[] = {
             { "W", 1 }, { "H", 2 }, { "X", 3 }, { "Y", 4 },
             { "L", 5 }, { "C", 6 }, { "V", 7 }, { "T", 8 },
             { "E", 9 }, { "D", 10 }, { "A", 11 }, { "N", 12 },
-            { "S", 13 }, { NULL, 0 }
+            { "S", 13 }, { "B", 14 }, { NULL, 0 }
         };
         const char *n;
         int sel = 0, si;
@@ -1362,11 +1371,8 @@ struct val builtin_raw(const char *up)
                 sel = sels[si].code;
                 break;
             }
-        if (sel == 0) {
-            if (is_kw("B", 0))
-                cv_err("SPRITE(B ...) is not translated");
+        if (sel == 0)
             cv_err("SPRITE() wants a selector letter");
-        }
         if (sel == 13) {
             /* SPRITE(S) - the sprite that triggered the last collision
                interrupt.  An argument is accepted and ignored, because
@@ -1536,6 +1542,12 @@ struct val builtin_raw(const char *up)
             { "FONTWIDTH",  "mm_fontwidth()", TY_I },
             { "HPOS",       "mm_hpos()", TY_I },
             { "VPOS",       "mm_vpos()", TY_I },
+            /* COLOUR's ink and paper (MM_Misc.c fun_info: gui_fcolour
+               and gui_bcolour), in either spelling */
+            { "FCOLOUR",    "mm_fg()", TY_I },
+            { "FCOLOR",     "mm_fg()", TY_I },
+            { "BCOLOUR",    "mm_bg()", TY_I },
+            { "BCOLOR",     "mm_bg()", TY_I },
             { "DEVICE",     "mm_device()", TY_S },
             { "PLATFORM",   "mm_platform()", TY_S },
             { "PATH",       "mm_path()", TY_S },
@@ -1572,6 +1584,17 @@ struct val builtin_raw(const char *up)
                kernel runs - the firmware's answer for OPTION SYSTEM I2C
                on those pins */
             { "SYSTEM I2C", "\"\\003\" \"I2C\"", TY_S },
+            /* the firmware's "Ready", "Not present" or "Not Configured"
+               for B:.  The card here is the root filesystem, so a
+               program that is running can only be told it is ready. */
+            { "SDCARD", "\"\\005\" \"Ready\"", TY_S },
+            /* C:, a USB flash drive (PicoMite 147a93d): the kernel has
+               no USB mass storage, the firmware's answer for a build
+               without it */
+            { "USBDRIVE", "\"\\016\" \"Not Configured\"", TY_S },
+            /* 1 while a telnet client has the console (a WebMite's,
+               94c7a0f): the kernel has no telnet console */
+            { "TELNET", "0LL", TY_I },
             { NULL, NULL, 0 }
         };
         static const struct { const char *kw, *call; } witharg[] = {
@@ -1623,6 +1646,37 @@ struct val builtin_raw(const char *up)
             (void)nxt();
             expect_op(")");
             return mkval("8LL", TY_I);
+        }
+        if (strcmp(two, "BBC BUFFER") == 0) {
+            /* MM.INFO(BBC BUFFER [channel]) (PicoMite 6f263f7): the
+               notes a PLAY BBC SOUND queue takes before it waits, or
+               with no channel the fewest of the four - the kernel's
+               ADVAL(-5) to (-8) */
+            const char *ch = "-1LL";
+
+            (void)nxt();
+            if (!is_op(")", 0))
+                ch = as_int(expr());
+            expect_op(")");
+            return mkval(sfmt("mm_bbc_free(%s)", ch), TY_I);
+        }
+        if (strcmp(t->up, "THREAD") == 0) {
+            /* MM.INFO(THREAD) the running thread (0 the main program),
+               MM.INFO(THREAD n) its state, MM.INFO(THREAD LOCK k) the
+               thread that has lock k - mmb_thread.c */
+            const char *n;
+
+            if (strcmp(two, "THREAD LOCK") == 0) {
+                (void)nxt();
+                n = as_int(expr());
+                expect_op(")");
+                return mkval(sfmt("mm_thr_lockowner(%s)", n), TY_I);
+            }
+            if (accept_op(")"))
+                return mkval("mm_thr_id()", TY_I);
+            n = as_int(expr());
+            expect_op(")");
+            return mkval(sfmt("mm_thr_state(%s)", n), TY_I);
         }
         if (strcmp(t->up, "PIN") == 0) {
             /* MM.INFO(PIN n): the pin's function as the firmware names
@@ -1715,11 +1769,17 @@ struct val builtin_raw(const char *up)
             cv_err("MM.INFO(%s ...) is not supported; translated are "
                    "DEVICE, PLATFORM, PATH, CURRENT, DRIVE, VERSION, "
                    "ERRNO, ERRMSG, FLAGS, FONTHEIGHT, FONTWIDTH, HPOS, "
-                   "VPOS, UPTIME, DISK SIZE, FREE SPACE, PSRAM SIZE, HEAP, WRITEBUFF, "
-                   "LCDPANEL, SYSTEM I2C, IP ADDRESS, "
-                   "MAX CONNECTIONS, OPTION BASE, PIN n, PINNO, FILESIZE, "
-                   "EXISTS FILE, EXISTS DIR, FONT ADDRESS n and "
+                   "VPOS, FCOLOUR, BCOLOUR, UPTIME, DISK SIZE, FREE SPACE, PSRAM SIZE, HEAP, WRITEBUFF, "
+                   "LCDPANEL, SYSTEM I2C, SDCARD, USBDRIVE, TELNET, "
+                   "IP ADDRESS, MAX CONNECTIONS, BBC BUFFER [channel], "
+                   "THREAD [n | LOCK k], "
+                   "OPTION BASE, PIN n, PINNO, FILESIZE, "
+                   "EXISTS FILE, EXISTS DIR, FONT, FONT ADDRESS n and "
                    "FLASH ADDRESS n", t->text);
+        /* MM.INFO(FONT): the current font's number, as fun_info's
+           (gui_font >> 4) + 1 - the same 1..16 FONT takes */
+        if (accept_op(")"))
+            return mkval("mm_font_no()", TY_I);
         t = nxt();
         if (t->kind != T_ID || strcmp(t->up, "ADDRESS") != 0)
             cv_err("MM.INFO(FONT %s ...) is not supported; translated "

@@ -164,6 +164,29 @@ MMINTEGER mm_bbc_sound(MMINTEGER chan, MMINTEGER amp, MMINTEGER pitch, MMINTEGER
 MMINTEGER mm_bbc_env(MMINTEGER lo, MMINTEGER hi) { (void)lo; (void)hi; return -1; }
 void mm_bbc_quiet(void) { }
 
+/* MM.INFO(BBC BUFFER [channel]): no queues, so all 16 free */
+MMINTEGER mm_bbc_free(MMINTEGER chan)
+{
+	if (chan < -1 || chan > 3)
+		MM_RAISEV("Number out of bounds", 0);
+	return MM_BBC_QLEN;
+}
+
+/* Print Screen under OPTION PRINTSCREEN ON (mm_ps_save: "saveimage -s",
+   "-p" for a PNG): the firmware's save to its name, A:/SCREEN_yyyymmdd_
+   hhmmss (Console.c ScreenShotSave), made from DATE$ and TIME$ as it
+   runs.  A failure says nothing, as the firmware's FileTry. */
+static void mm_ps_run(char *const argv[])
+{
+	char line[200];
+	int png = argv[1] != NULL && argv[2] != NULL;
+
+	snprintf(line, sizeof(line), "SAVE %s \"A:/SCREEN_\"+MID$(DATE$,7,4)+MID$(DATE$,4,2)+LEFT$(DATE$,2)"
+		 "+\"_\"+LEFT$(TIME$,2)+MID$(TIME$,4,2)+RIGHT$(TIME$,2)+\"%s\"",
+		 png ? "PNG" : "IMAGE", png ? ".PNG" : ".BMP");
+	(void)cmm2->basic_cmd(line);
+}
+
 MMINTEGER mm_play_start(void)
 {
 	if (mm_play_owner()) {
@@ -309,6 +332,7 @@ void mm_font(MMINTEGER font, MMINTEGER scale)
 
 MMINTEGER mm_fontwidth(void)  { return (MMINTEGER)mm_gcw * mm_gscale; }
 MMINTEGER mm_fontheight(void) { return (MMINTEGER)mm_gch * mm_gscale; }
+MMINTEGER mm_font_no(void) { return (MMINTEGER)mm_gfont; }
 
 void mm_font_cur(MMINTEGER *font, MMINTEGER *scale)
 {
@@ -912,22 +936,23 @@ MMINTEGER mm_colour_index(MMINTEGER rgb)
 
 #elif MMB_CMM2_PART == 3
 
-/* FRAMEBUFFER's hooks: the firmware's statements (the PicoMite's, in a
-   4 or 1-bit mode: Rgb121.c).  N, F and L are 0, 1 and 2 here.  The
-   PC3's layer is the LCD PicoMite's, shown only by MERGE (L over F onto
-   the screen, a colour transparent): that is the firmware's framebuffer
-   2, which its FRAMEBUFFER MERGE c puts over F into N so, where its own
-   L is a VGA PicoMite's, laid over the screen every frame */
-static const char mm_cmm2_fbl[] = "NF2";
+/* FRAMEBUFFER's hooks: the firmware's statements (the PicoMite's VGA and
+   HDMI FRAMEBUFFER, in a 4 or 1-bit mode: Rgb121.c), which has all five
+   buffers, so each is its own here and a translated program's are what
+   the interpreter's would be: L and T laid over the screen every frame,
+   MERGE 2 over F.  The firmware's messages are the program's. */
+static const char mm_cmm2_fbl[] = "NFL2T";
 
-static int mm_fb_open_hw(int claim, int which)
+static int mm_fb_open_hw(int claim, int which, int tcol)
 {
 	char line[40];
 
-	if (claim)
-		snprintf(line, sizeof(line), "FRAMEBUFFER CREATE%s", which == MM_FB_L ? " 2" : "");
-	else
+	if (!claim)
 		snprintf(line, sizeof(line), "FRAMEBUFFER CLOSE %c", mm_cmm2_fbl[which]);
+	else if (which == MM_FB_L || which == MM_FB_T)
+		snprintf(line, sizeof(line), "FRAMEBUFFER LAYER%s %d", which == MM_FB_T ? " TOP" : "", tcol);
+	else
+		snprintf(line, sizeof(line), "FRAMEBUFFER CREATE%s", which == MM_FB_2 ? " 2" : "");
 	return cmm2->basic_cmd(line) < 0 ? -1 : 0;
 }
 
@@ -947,11 +972,12 @@ static void mm_fb_copy_hw(int src, int dst)
 	mm_cmm2_cmd(line);
 }
 
-static int mm_fb_merge_hw(int colour)
+/* MERGE [colour] [,B]: the B is the wait for the frame's end */
+static int mm_fb_merge_hw(int colour, int wait)
 {
 	char line[40];
 
-	snprintf(line, sizeof(line), "FRAMEBUFFER MERGE %d", colour);
+	snprintf(line, sizeof(line), "FRAMEBUFFER MERGE %d%s", colour, wait ? ",B" : "");
 	return mm_cmm2_cmd(line) < 0 ? -1 : 0;		/* (the firmware's message) */
 }
 
@@ -960,13 +986,32 @@ static void mm_fb_wait_hw(void)
 	mm_cmm2_cmd("FRAMEBUFFER WAIT");
 }
 
-/* CREATE hands back blank buffers already (Rgb121.c) */
-static void mm_fb_clear_hw(int which) { (void)which; }
+/* CREATE and LAYER hand back buffers filled already, a layer with its
+   transparent colour (Rgb121.c FbCreate) */
+static void mm_fb_clear_hw(int which, int idx) { (void)which; (void)idx; }
 
 /* the page drawn on, flooded: the firmware's CLS */
 static void mm_fb_paint_hw(MMINTEGER rgb)
 {
 	cmm2->gfx_cls((int)(rgb & MM_COLBITS));
 }
+
+/* the bits a pixel of the page drawn on, and its size; 0 without one */
+static int mm_fb_depth_hw(int *w, int *h)
+{
+	cmm2_target t;
+
+	if (mm_cmm2_target(&t) < 0)
+		return 0;
+	*w = (int)t.width;
+	*h = (int)t.height;
+	return (int)t.bpp;
+}
+
+/* FRAMEBUFFER WARPH, WARPV, AFFINE and SPAN and BLIT RESIZE: the
+   firmware's (Warp.c, Rgb121BlitResize) read BASIC arrays and no service
+   takes a compiled program's yet, so "not available on this machine" */
+static int mm_fb_warp_hw(struct mm_gfx_warp *g) { (void)g; errno = ENOTTY; return -1; }
+static int mm_fb_resize_hw(struct mm_gfx_resize *g) { (void)g; errno = ENOTTY; return -1; }
 
 #endif

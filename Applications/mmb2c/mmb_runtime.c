@@ -35,6 +35,14 @@
 #include <signal.h>     /* the console must be given back on a signal too */
 #endif
 
+/* THREAD: each thread's own C stack, switched by ucontext on Linux
+ * (mmb_thread.c, which says why).  Not under fcc's own compile of the
+ * runtime, which has no ucontext whatever its preprocessor says. */
+#if defined(__linux__) && !defined(__FUZIX__) \
+    && (!defined(MM_FCC) || defined(MM_HOSTED))
+#include <ucontext.h>
+#endif
+
 /*
  * THE ONE DOOR TO /dev/sys.
  *
@@ -74,6 +82,13 @@ int pc3_sys_ioctl(int fd, unsigned long code, void *arg);
 int pc3_rd1(void);              /* one byte from the terminal OR the window */
 int pc3_key_ready(void);        /* the window's keyboard, when there is no tty */
 unsigned long pc3_fb_map(int fd, unsigned long *pool);  /* MM.INFO(WRITEBUFF) */
+/* a PC's serial ports, as the OS names them (pc3host client/pc3com.c) */
+int pc3_com_open(const char *name, long baud, int bits, int parity, int stop);
+int pc3_com_read(int h, void *buf, int n);      /* never waits: 0 none */
+int pc3_com_write(int h, const void *buf, int n);
+int pc3_com_drain(int h);
+int pc3_com_close(int h);
+int pc3_com_list(char *buf, int size);  /* "name\tdescription\n" each */
 #define mm_sys_open()              pc3_sys_open()
 #define mm_sys_ioctl(fd, code, a)  pc3_sys_ioctl((fd), (code), (void *)(a))
 #elif defined(CMM2)
@@ -97,6 +112,21 @@ int cmm2_sys_ioctl(int fd, unsigned long code, void *arg);
  */
 static int *mm_est;     /* [0] poison, [1] skip count, [2] FUNCTION depth,
                            [3] the depth the count is used up at        */
+
+/* THREAD (mmb_thread.c, at the end of this file): the running thread,
+ * 0 the main program - an error names it - and the two places the rest
+ * of the runtime asks it something. */
+static int mmx_cur;
+static int mmx_pausing(MMFLOAT ms);
+static int mmx_in_thread(void);
+static void mmx_lf_push(void *p);
+static void mmx_lf_pop(void *p);
+static void mmx_mode_all(void);
+static void mmx_stopped(void);
+static int mmx_io_wait(int fd, MMINTEGER us);
+#ifdef PC_HOST
+static int mmx_io_pause(MMINTEGER us);  /* the serial ports' */
+#endif
 
 /* "an error has been recorded and this statement is being abandoned" */
 static int mm_poisoned(void)
@@ -173,7 +203,10 @@ static void mm_tb_hex(unsigned long v)
 static char   (*mm_pool)[MM_STRSZ];
 static unsigned mm_pool_top = 0;
 #else
-static char     mm_pool[MM_TMPN][MM_STRSZ];
+/* A pointer as under bcrun: a THREAD has a pool of its own, and the
+ * switch points this at it (mmb_thread.c). */
+static char     mm_pool_main[MM_TMPN][MM_STRSZ];
+static char   (*mm_pool)[MM_STRSZ] = mm_pool_main;
 static unsigned mm_pool_top = 0;
 #endif
 
@@ -211,7 +244,8 @@ void mm_hosted_bind(char *pool, void *byref)
     mm_pool_top = mm_byref_top = 0;
 }
 #else
-static union mm_byref_u mm_byref_pool[MM_BYREFN];
+static union mm_byref_u mm_byref_main[MM_BYREFN];
+static union mm_byref_u *mm_byref_pool = mm_byref_main;
 static unsigned mm_byref_top = 0;
 #endif
 
@@ -1396,49 +1430,267 @@ char *mm_hex(MMINTEGER v, MMINTEGER w) { return mm_base(v, w, 16); }
 char *mm_oct(MMINTEGER v, MMINTEGER w) { return mm_base(v, w,  8); }
 char *mm_bin(MMINTEGER v, MMINTEGER w) { return mm_base(v, w,  2); }
 
+/* BASE$(base, n [, digits]) (PicoMite b2ded8c), fun_base: HEX$ in any
+ * base from 2 to 36 */
+char *mm_base_s(MMINTEGER base, MMINTEGER v, MMINTEGER w)
+{
+    if (base < 2 || base > 36)
+        MM_RAISEV("Number out of bounds", mm_base(v, w, 10));
+    return mm_base(v, w, (int)base);
+}
+
 /* ---- BYTE(), TRIM$(), FIELD$(): moved to mmb_misc.h ---------------- */
 
-/* ---- FORMAT$() ----------------------------------------------------- */
-/* mirrors format_float() in core/MM_Misc.c: exactly one specifier,
- * rendered through the same FloatToStr so the digits agree.           */
+/* ---- FORMAT$() -----------------------------------------------------
+ * format_float() in the PicoMite's core/MM_Misc.c, as V8.00.00b3 has it
+ * (ffb1727): exactly one specifier, and the digits what C's printf
+ * makes - exact, rounded half to even on the binary value, to any
+ * precision - where the firmware's FloatToStr, which this used, is
+ * exact to about 15 digits and rounds a tie up (0.125 at two places
+ * was 0.13; printf and b3 say 0.12).  "inf" and "nan" as C has them.
+ * The default precision stays the manual's 4, not C's 6.  STR$ and
+ * PRINT keep FloatToStr (mm_float_to_str), as the firmware does.     */
 
-static int mm_decexp(double av)
-{
-    int X = (int)floor(log10(av));
-    double p10 = pow(10.0, (double)X);
-    if (av < p10) X--;
-    else if (av >= p10 * 10.0) X++;
-    return X;
-}
+/* The firmware does it with newlib's big numbers, which this C library
+ * does not have, so a small one of our own: an unsigned integer in
+ * 32-bit limbs, least significant first, n of them in use.  The widest
+ * FORMAT$ makes is about 1080 bits (10^324 against 2^1074 for the
+ * smallest double, ten times that and doubled in the digit loop), so 40
+ * limbs leave room; a sum that would pass them is cut, which no double
+ * reaches.  Static, three of them: 492 bytes. */
+#define MM_BN_W 40
+typedef struct { int n; unsigned int w[MM_BN_W]; } mm_bn;
 
-static void mm_striptz(char *s)
+static void mm_bn_set(mm_bn *a, unsigned long long v)
 {
-    char *dot = strchr(s, '.');
-    char *e;
-    if (!dot) return;
-    e = s + strlen(s);
-    while (e > dot + 1 && e[-1] == '0') e--;
-    if (e == dot + 1) e--;
-    *e = 0;
-}
-
-static void mm_fmt_exp(char *num, double val, int mantdec, int trimz)
-{
-    double av = fabs(val);
-    int X = (av == 0.0) ? 0 : mm_decexp(av);
-    double mant = (av == 0.0) ? 0.0 : val / pow(10.0, (double)X);
-    char *d;
-    mm_float_to_str(num, mant, 0, mantdec, ' ');
-    d = (num[0] == '-') ? num + 1 : num;
-    if (d[0] == '1' && d[1] == '0') {
-        X++;
-        mant = val / pow(10.0, (double)X);
-        mm_float_to_str(num, mant, 0, mantdec, ' ');
+    a->n = 0;
+    while (v) {
+        a->w[a->n++] = (unsigned int)v;
+        v >>= 32;
     }
-    if (trimz) mm_striptz(num);
-    num += strlen(num);
-    *num++ = 'e';
-    mm_int_to_str_pad(num, X, '0', -3, 10);
+}
+
+static void mm_bn_mul(mm_bn *a, unsigned int m)        /* a *= m */
+{
+    unsigned long long t;
+    unsigned int c = 0;
+    int i;
+
+    for (i = 0; i < a->n; i++) {
+        t = (unsigned long long)a->w[i] * m + c;
+        a->w[i] = (unsigned int)t;
+        c = (unsigned int)(t >> 32);
+    }
+    if (c && a->n < MM_BN_W)
+        a->w[a->n++] = c;
+}
+
+static void mm_bn_shl(mm_bn *a, int k)                 /* a <<= k */
+{
+    int ws = k >> 5, bs = k & 31, i;
+
+    if (a->n == 0)
+        return;
+    if (bs) {
+        unsigned int c = 0;
+
+        for (i = 0; i < a->n; i++) {
+            unsigned int v = a->w[i];
+
+            a->w[i] = (v << bs) | c;
+            c = v >> (32 - bs);
+        }
+        if (c && a->n < MM_BN_W)
+            a->w[a->n++] = c;
+    }
+    if (ws) {
+        if (a->n + ws > MM_BN_W)
+            ws = MM_BN_W - a->n;
+        memmove(a->w + ws, a->w, (size_t)a->n * sizeof a->w[0]);
+        memset(a->w, 0, (size_t)ws * sizeof a->w[0]);
+        a->n += ws;
+    }
+}
+
+static void mm_bn_pow5(mm_bn *a, int k)                /* a *= 5^k */
+{
+    unsigned int p = 1;
+
+    for (; k >= 13; k -= 13)
+        mm_bn_mul(a, 1220703125u);                     /* 5^13 */
+    while (k--)
+        p *= 5;
+    mm_bn_mul(a, p);
+}
+
+static int mm_bn_cmp(const mm_bn *a, const mm_bn *b)
+{
+    int i;
+
+    if (a->n != b->n)
+        return a->n < b->n ? -1 : 1;
+    for (i = a->n - 1; i >= 0; i--)
+        if (a->w[i] != b->w[i])
+            return a->w[i] < b->w[i] ? -1 : 1;
+    return 0;
+}
+
+static void mm_bn_sub(mm_bn *a, const mm_bn *b)        /* a -= b, a >= b */
+{
+    unsigned long long t;
+    unsigned int borrow = 0;
+    int i;
+
+    for (i = 0; i < a->n; i++) {
+        t = (unsigned long long)a->w[i] - (i < b->n ? b->w[i] : 0) - borrow;
+        a->w[i] = (unsigned int)t;
+        borrow = (unsigned int)(t >> 63);
+    }
+    while (a->n && a->w[a->n - 1] == 0)
+        a->n--;
+}
+
+/* The decimal digits of |val| as C's printf makes them, format_digits
+ * in the firmware: the value is M * 2^E exactly, made r / s in [1, 10)
+ * by 10^X, and each digit taken by subtracting s.  mode 2: ndig
+ * significant digits; mode 3: ndig after the point.  Trailing zeros
+ * are left out; the count is returned, *decpt is where the point goes
+ * (9999 for an infinity or a NaN: D is then "I" or "N"), *neg the
+ * sign.  D holds 80. */
+static int mm_fmt_digits(char *D, double val, int mode, int ndig, int *decpt,
+                         int *neg)
+{
+    static mm_bn r, s, t;
+    union { double d; unsigned long long u; } b;
+    unsigned long long m;
+    int e, X, S, i, n, c;
+
+    b.d = val;
+    *neg = (int)(b.u >> 63);
+    b.u &= ~(1ULL << 63);
+    e = (int)((b.u >> 52) & 0x7FF);
+    m = b.u & ((1ULL << 52) - 1);
+    if (e == 0x7FF) {
+        D[0] = m ? 'N' : 'I';
+        *decpt = 9999;
+        return 1;
+    }
+    if (e == 0 && m == 0) {
+        D[0] = '0';
+        *decpt = 1;
+        return 1;
+    }
+    if (e) {
+        m |= 1ULL << 52;
+        e -= 1075;
+    } else
+        e = -1074;                                     /* a subnormal */
+    mm_bn_set(&r, m);                                  /* val = r * 2^e */
+    mm_bn_set(&s, 1);
+    if (e > 0)
+        mm_bn_shl(&r, e);
+    else if (e < 0)
+        mm_bn_shl(&s, -e);
+    X = (int)floor(log10(b.d));                        /* (an estimate: put right below) */
+    if (X > 0) {
+        mm_bn_pow5(&s, X);
+        mm_bn_shl(&s, X);
+    } else if (X < 0) {
+        mm_bn_pow5(&r, -X);
+        mm_bn_shl(&r, -X);
+    }
+    if (mm_bn_cmp(&r, &s) < 0) {                       /* r / s below 1 */
+        X--;
+        mm_bn_mul(&r, 10);
+    }
+    t = s;
+    mm_bn_mul(&t, 10);
+    if (mm_bn_cmp(&r, &t) >= 0) {                      /* r / s 10 or more */
+        X++;
+        s = t;
+    }
+    S = mode == 2 ? ndig : X + 1 + ndig;               /* the digits wanted */
+    if (S > 79)
+        S = 79;
+    n = 0;
+    if (S <= 0) {
+        /* %f of a value below its last decimal: 0, or 1 in that decimal
+         * if more than half of it */
+        c = -1;
+        if (S == 0) {
+            t = s;
+            mm_bn_mul(&t, 5);
+            c = mm_bn_cmp(&r, &t);
+        }
+        if (c > 0) {
+            D[n++] = '1';
+            X++;
+        } else
+            X = -ndig - 1;
+    } else {
+        for (i = 0; i < S; i++) {
+            int d = 0;
+
+            while (mm_bn_cmp(&r, &s) >= 0) {
+                mm_bn_sub(&r, &s);
+                d++;
+            }
+            D[n++] = (char)('0' + d);
+            if (i < S - 1)
+                mm_bn_mul(&r, 10);
+        }
+        /* the rest against half of the last digit: up, or to even on a tie */
+        mm_bn_shl(&r, 1);
+        c = mm_bn_cmp(&r, &s);
+        if (c > 0 || (c == 0 && (D[n - 1] & 1))) {
+            for (i = n - 1; i >= 0 && D[i] == '9'; i--)
+                D[i] = '0';
+            if (i >= 0)
+                D[i]++;
+            else {                                     /* 99..9 became 100..0 */
+                D[0] = '1';
+                X++;
+            }
+        }
+    }
+    while (n > 1 && D[n - 1] == '0')
+        n--;
+    D[n] = 0;
+    *decpt = X + 1;
+    return n;
+}
+
+/* D's n digits as d.ddd and an exponent X ("e+05": a sign and two
+ * digits at least), with dec decimals, zeros added */
+static char *mm_fmt_e(char *o, const char *D, int n, int X, int dec)
+{
+    int i;
+
+    *o++ = D[0];
+    if (dec > 0)
+        *o++ = '.';
+    for (i = 1; i <= dec; i++)
+        *o++ = i < n ? D[i] : '0';
+    *o++ = 'e';
+    mm_int_to_str_pad(o, X, '0', -3, 10);
+    return o + strlen(o);
+}
+
+/* D's n digits with the point decpt digits in, and dec decimals: zeros
+ * added before and after as needed */
+static void mm_fmt_fixed(char *o, const char *D, int n, int decpt, int dec)
+{
+    int i;
+
+    if (decpt <= 0)
+        *o++ = '0';
+    for (i = 0; i < decpt; i++)
+        *o++ = i < n ? D[i] : '0';
+    if (dec > 0)
+        *o++ = '.';
+    for (i = decpt; i < decpt + dec; i++)
+        *o++ = (i >= 0 && i < n) ? D[i] : '0';
+    *o = 0;
 }
 
 char *mm_format(MMFLOAT val, const char *fmtstr)
@@ -1451,7 +1703,7 @@ char *mm_format(MMFLOAT val, const char *fmtstr)
        refused below */
     char flagbuf[8], num[96], body[104], out[2 * (MM_STRLEN + 1)];
     char *o = out;
-    int nf = 0, width = 0, prec = 4, type, upper, bl, pad;
+    int nf = 0, width = 0, prec = 4, type, upper, bl, pad, finite = 1;
     size_t pre;
     char *t;
 
@@ -1481,24 +1733,48 @@ char *mm_format(MMFLOAT val, const char *fmtstr)
     if (prec > 30) prec = 30;
     if (width > 250) width = 250;
 
-    if (type == 'e' || type == 'E') {
-        mm_fmt_exp(num, val, prec, 0);
-    } else if (type == 'g' || type == 'G') {
-        int P = prec ? prec : 1;
-        double av = fabs(val);
-        int X = (av == 0.0) ? 0 : mm_decexp(av);
-        if (X >= -4 && X < P) {
-            int dec = P - 1 - X;
-            if (dec < 0) dec = 0;
-            mm_float_to_str(num, val, 0, dec, ' ');
-            mm_striptz(num);
-        } else {
-            mm_fmt_exp(num, val, P - 1, 1);
-        }
-    } else {
-        mm_float_to_str(num, val, 0, prec, ' ');
+    /* the number itself, '-' for a negative and nothing for a positive:
+     * the flags and the width are applied after */
+    {
+        char D[80], *d = num;
+        int n, decpt, neg, alt = strchr(flagbuf, '#') != NULL;
+        int P = prec ? prec : 1;                       /* %g: significant digits */
+
+        if (type == 'e' || type == 'E')
+            n = mm_fmt_digits(D, val, 2, prec + 1, &decpt, &neg);
+        else if (type == 'g' || type == 'G')
+            n = mm_fmt_digits(D, val, 2, P, &decpt, &neg);
+        else
+            n = mm_fmt_digits(D, val, 3, prec, &decpt, &neg);
+        if (neg)
+            *d++ = '-';
+        if (decpt == 9999) {                           /* never zero-padded */
+            strcpy(d, D[0] == 'N' ? "nan" : "inf");
+            finite = 0;
+        } else if (type == 'e' || type == 'E')
+            mm_fmt_e(d, D, n, decpt - 1, prec);
+        else if (type == 'g' || type == 'G') {
+            /* exponential below 1e-4 or from 10^P, else fixed; trailing
+             * zeros left out unless the # flag */
+            int X = decpt - 1;
+
+            if (X < -4 || X >= P)
+                mm_fmt_e(d, D, n, X, alt ? P - 1 : n - 1);
+            else
+                mm_fmt_fixed(d, D, n, decpt, alt ? P - 1 - X
+                                                 : (n > decpt ? n - decpt : 0));
+        } else if (decpt + prec < 76)                  /* the firmware's num[80] - 4 */
+            mm_fmt_fixed(d, D, n, decpt, prec);
+        else                                           /* more digits than that holds: */
+            mm_float_to_str(num, val, 0, prec, ' ');   /* FloatToStr, as the firmware */
     }
-    if (upper) { char *z; for (z = num; *z; z++) if (*z == 'e') *z = 'E'; }
+    if (upper) {
+        char *z;
+
+        for (z = num; *z; z++)
+            if (*z >= 'a' && *z <= 'z')
+                *z -= 'a' - 'A';
+    }
 
     {
         char esign = 0;
@@ -1511,7 +1787,7 @@ char *mm_format(MMFLOAT val, const char *fmtstr)
     bl = (int)strlen(body);
     pad = width - bl;
     if (pad > 0 && strchr(flagbuf, '-') == NULL) {
-        if (strchr(flagbuf, '0')) {
+        if (strchr(flagbuf, '0') && finite) {
             int sgn = (body[0] == '+' || body[0] == '-' || body[0] == ' ') ? 1 : 0;
             memcpy(o, body, (size_t)sgn);
             memset(o + sgn, '0', (size_t)pad);
@@ -1610,6 +1886,11 @@ static const char *mm_fname_in(const char *mmstr, int which)
         p += 2;
         if (p[0] == '/' || p[0] == '\\')
             p++;
+        /* "A:/", "B:/" or "A:" alone is the drive's root, which is the
+           directory the program runs from: "." and not "", so EXISTS
+           DIR answers 1 for it, as there (PicoMite 1a7980f) */
+        if (*p == 0)
+            return ".";
     }
     for (q = p; *q; q++)
         if (*q == '\\')
@@ -1625,6 +1906,275 @@ static const char *mm_fname_in(const char *mmstr, int which)
 
 #define mm_fname(s)  mm_fname_in(s, 0)
 #define mm_fname2(s) mm_fname_in(s, 1)
+
+/* ================= serial ports =====================================
+ * OPEN "port:baud,buffer,interrupt,level,options" AS #n, as Serial.c's
+ * SerialOpen reads it.  On a PC the port is named as the OS names it -
+ * COM3 on Windows, /dev/ttyUSB0 on Linux - (Peter, 26 Nov 2026), and
+ * pc3host's client/pc3com.c opens it.  The board's UARTs are to come;
+ * there it is refused.
+ *
+ * As on the firmware: the received bytes wait in a buffer of the given
+ * size (1024 by default); LOC is how many, EOF is none, INPUT$ takes
+ * what there is without waiting, and LINE INPUT and INPUT wait for a
+ * line feed.  LOF is the free space of a 256-byte transmit buffer, all
+ * of it here, as writes go straight to the OS.  CLOSE waits for what
+ * was written to go.  The buffer is filled from the OS when it is
+ * looked at, and the OS keeps anything past its size, where the
+ * firmware's would drop the oldest. */
+#define MM_COM_TXBUF 256        /* TX_BUFFER_SIZE: an idle port's LOF */
+
+typedef struct {
+    int h;                      /* pc3_com_* handle */
+    int intr;                   /* the spec named an interrupt, armed */
+    unsigned char *rx;
+    int size, head, count, level;
+} MMCom;
+static MMCom mm_com[MM_MAXFILES + 1];
+
+static int mm_is_com(MMINTEGER fnbr)
+{
+    return fnbr >= 1 && fnbr <= MM_MAXFILES && mm_chan[fnbr].mode == MM_F_COM;
+}
+
+#ifdef PC_HOST
+static void mm_com_pump(MMCom *c)
+{
+    unsigned char tmp[256];
+    int want, n, i;
+
+    while (c->count < c->size) {
+        want = c->size - c->count;
+        if (want > (int)sizeof tmp)
+            want = (int)sizeof tmp;
+        n = pc3_com_read(c->h, tmp, want);
+        if (n <= 0)
+            break;
+        for (i = 0; i < n; i++)
+            c->rx[(c->head + c->count++) % c->size] = tmp[i];
+        if (n < want)
+            break;
+    }
+}
+
+static int mm_com_getc(MMINTEGER fnbr)
+{
+    MMCom *c = &mm_com[fnbr];
+    int v;
+
+    mm_com_pump(c);
+    if (c->count == 0)
+        return -1;
+    v = c->rx[c->head];
+    c->head = (c->head + 1) % c->size;
+    c->count--;
+    return v;
+}
+
+static void mm_com_putc(MMINTEGER fnbr, int ch)
+{
+    unsigned char b = (unsigned char)ch;
+
+    if (pc3_com_write(mm_com[fnbr].h, &b, 1) != 1)
+        mm_error("Serial port write failed");
+}
+
+static MMINTEGER mm_com_waiting(MMINTEGER fnbr)
+{
+    mm_com_pump(&mm_com[fnbr]);
+    return mm_com[fnbr].count;
+}
+
+static void mm_com_close(MMINTEGER fnbr)
+{
+    MMCom *c = &mm_com[fnbr];
+
+    pc3_com_drain(c->h);        /* what was written goes first */
+    pc3_com_close(c->h);
+    free(c->rx);
+    memset(c, 0, sizeof *c);
+}
+
+/* LINE INPUT's wait for the rest of a line */
+static void mm_com_idle(void)
+{
+    fflush(stdout);
+    if (!mmx_io_pause(1000))    /* THREAD: the others run meanwhile */
+        usleep(1000);
+}
+#else
+static int mm_com_getc(MMINTEGER fnbr) { (void)fnbr; return -1; }
+static void mm_com_putc(MMINTEGER fnbr, int ch) { (void)fnbr; (void)ch; }
+static MMINTEGER mm_com_waiting(MMINTEGER fnbr) { (void)fnbr; return 0; }
+static void mm_com_close(MMINTEGER fnbr) { (void)fnbr; }
+static void mm_com_idle(void) { }
+#endif
+
+/* the spec's fields: what follows the port's name, split at commas,
+ * the options (EVEN, ODD, S2, 7BIT, INV ...) taken off the end first */
+static int mm_com_upeq(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+        if ((*a >= 'a' && *a <= 'z' ? *a - 32 : *a) != *b)
+            return 0;
+    return *a == 0 && *b == 0;
+}
+
+void mm_open_com(const char *spec, MMINTEGER fnbr, MMINTEGER handled)
+{
+    char buf[MM_STRSZ], *f[24], *p, *e;
+    int nf = 0, i, k, bits = 8, parity = 0, stop = 1, size = 1024, level = 1;
+    long baud = 9600;
+
+    if (fnbr < 1 || fnbr > MM_MAXFILES) MM_RAISE("Invalid file number");
+    if (mm_chan[fnbr].mode != 0) MM_RAISE("File number is already open");
+    strcpy(buf, mm_cstr(spec));
+    p = strchr(buf, ':');
+    if (p == NULL)
+        MM_RAISE("COM specification");
+    *p++ = 0;
+    f[nf++] = buf;
+    for (;;) {                  /* the fields, blanks taken off */
+        e = strchr(p, ',');
+        if (e)
+            *e = 0;
+        while (*p == ' ')
+            p++;
+        for (k = (int)strlen(p); k > 0 && p[k - 1] == ' '; k--)
+            p[k - 1] = 0;
+        if (nf < 24)
+            f[nf++] = p;
+        if (!e)
+            break;
+        p = e + 1;
+    }
+    if (nf == 2 && f[1][0] == 0)
+        nf = 1;                 /* "COM1:" alone */
+    for (i = 0; i < 5; i++) {
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "EVEN")) {
+            if (parity) MM_RAISE("Syntax");
+            parity = 1; nf--;
+        }
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "ODD")) {
+            if (parity) MM_RAISE("Syntax");
+            parity = 2; nf--;
+        }
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "INV"))
+            MM_RAISE("INV is not supported on a PC");
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "DE"))
+            MM_RAISE("DE not Supported");
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "OC"))
+            MM_RAISE("OC not Supported");
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "9BIT"))
+            MM_RAISE("9BIT not Supported");
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "S2")) {
+            stop = 2; nf--;
+        }
+        if (nf > 1 && mm_com_upeq(f[nf - 1], "7BIT")) {
+            bits = 7; nf--;
+        }
+    }
+    if (nf > 5)
+        MM_RAISE("COM specification");
+    if (nf > 1 && f[1][0]) {
+        baud = strtol(f[1], &e, 10);
+        if (*e || baud < 1)
+            MM_RAISE("COM specification");
+    }
+    if (nf > 2 && f[2][0]) {
+        size = (int)strtol(f[2], &e, 10);
+        if (*e || size < 1)
+            MM_RAISE("COM specification");
+    }
+    if (nf > 3 && f[3][0] && !handled)
+        MM_RAISE("A serial port's interrupt must be in a literal string");
+    if (nf > 4 && f[4][0]) {
+        level = (int)strtol(f[4], &e, 10);
+        if (*e || level < 1 || level > size)
+            MM_RAISE("COM specification");
+    }
+#ifdef PC_HOST
+    {
+        MMCom *c = &mm_com[fnbr];
+        int h = pc3_com_open(f[0], baud, bits, parity, stop);
+
+        if (h < 0) {
+            static char msg[MM_STRLEN + 32];
+
+            strcpy(msg, "Cannot open ");
+            strcat(msg, f[0]);
+            MM_RAISE(msg);
+        }
+        c->rx = (unsigned char *)malloc((size_t)size);
+        if (c->rx == NULL) {
+            pc3_com_close(h);
+            MM_RAISE("Not enough memory");
+        }
+        c->h = h;
+        c->size = size;
+        c->head = c->count = 0;
+        c->level = level;
+        c->intr = nf > 3 && f[3][0];
+        mm_chan[fnbr].f = NULL;
+        mm_chan[fnbr].mode = MM_F_COM;
+        mm_chan[fnbr].col = 1;
+    }
+#else
+    (void)bits; (void)parity; (void)stop; (void)baud; (void)level;
+    MM_RAISE("Serial ports are not available on this machine");
+#endif
+}
+
+#ifdef PC_HOST
+static void mm_list_put(const char *s)
+{
+    while (*s)
+        mm_putc((unsigned char)*s++);
+}
+#endif
+
+/* LIST SERIAL PORTS: a line for each port, its name as OPEN takes it
+ * and what the OS says it is.  The board's are to come. */
+void mm_list_serial(void)
+{
+#ifdef PC_HOST
+    static char buf[8192];
+    char *p, *e, *t;
+    int n = pc3_com_list(buf, (int)sizeof buf), k;
+
+    if (n <= 0) {
+        mm_list_put("No serial ports");
+        mm_pr_nl();
+        return;
+    }
+    for (p = buf; *p; p = e + 1) {
+        e = strchr(p, '\n');
+        if (e == NULL)
+            break;
+        *e = 0;
+        t = strchr(p, '\t');
+        if (t != NULL)
+            *t++ = 0;
+        mm_list_put(p);
+        if (t != NULL && *t) {
+            for (k = (int)strlen(p); k < 16; k++)
+                mm_list_put(" ");
+            mm_list_put(" ");
+            mm_list_put(t);
+        }
+        mm_pr_nl();
+    }
+#else
+    MM_RAISE("Serial ports are not available on this machine");
+#endif
+}
+
+MMINTEGER mm_com_ready(MMINTEGER fnbr)
+{
+    if (!mm_is_com(fnbr) || !mm_com[fnbr].intr)
+        return -1;
+    return mm_com_waiting(fnbr) >= mm_com[fnbr].level;
+}
 
 void mm_open(const char *fname, int mode, MMINTEGER fnbr)
 {
@@ -1659,7 +2209,10 @@ void mm_close(MMINTEGER fnbr)
 {
     if (fnbr < 1 || fnbr > MM_MAXFILES) MM_RAISE("Invalid file number");
     if (mm_chan[fnbr].mode == 0) return;
-    fclose(mm_chan[fnbr].f);
+    if (mm_chan[fnbr].mode == MM_F_COM)
+        mm_com_close(fnbr);
+    else
+        fclose(mm_chan[fnbr].f);
     mm_chan[fnbr].f = NULL;
     mm_chan[fnbr].mode = 0;
 }
@@ -1688,6 +2241,12 @@ void mm_flush(MMINTEGER fnbr)
     if (fnbr == 0) return;              /* the console: nothing to do */
     if (fnbr < 1 || fnbr > MM_MAXFILES) MM_RAISE("Invalid file number");
     if (mm_chan[fnbr].mode == 0) MM_RAISE("File number is not open");
+#ifdef PC_HOST
+    if (mm_chan[fnbr].mode == MM_F_COM) {
+        pc3_com_drain(mm_com[fnbr].h);
+        return;
+    }
+#endif
     fflush(mm_chan[fnbr].f);
 #if !defined(_WIN32)
     fsync(fileno(mm_chan[fnbr].f));
@@ -1698,7 +2257,13 @@ void mm_close_all(void)
 {
     int i;
     for (i = 1; i <= MM_MAXFILES; i++)
-        if (mm_chan[i].mode) { fclose(mm_chan[i].f); mm_chan[i].mode = 0; }
+        if (mm_chan[i].mode) {
+            if (mm_chan[i].mode == MM_F_COM)
+                mm_com_close(i);
+            else
+                fclose(mm_chan[i].f);
+            mm_chan[i].mode = 0;
+        }
 }
 
 /* ---- PRINT, channel aware ------------------------------------------ */
@@ -1710,7 +2275,10 @@ static void mm_outc(MMINTEGER fnbr, int c)
     if (fnbr == 0) { mm_putc(c); return; }
     ch = mm_ch(fnbr, 1);
     if (!ch) return;
-    fputc(c, ch->f);
+    if (ch->mode == MM_F_COM)
+        mm_com_putc(fnbr, c);
+    else
+        fputc(c, ch->f);
     /* the file's own column, counted as the console's is */
     if (c == '\r' || c == '\n') ch->col = 1;
     else if (c == '\t')         ch->col = (((ch->col - 1) / 8) + 1) * 8 + 1;
@@ -1774,6 +2342,8 @@ MMINTEGER mm_eof(MMINTEGER fnbr)
     {
         MMChan *ch = mm_ch(fnbr, 0);
         if (!ch) return 0;
+        if (ch->mode == MM_F_COM)       /* nothing waiting */
+            return mm_com_waiting(fnbr) == 0;
         f = ch->f;
     }
 #ifdef MM_FCC
@@ -1799,6 +2369,8 @@ MMINTEGER mm_loc(MMINTEGER fnbr)
     if (fnbr == 0) return 0;
     if (fnbr < 1 || fnbr > MM_MAXFILES || mm_chan[fnbr].mode == 0)
         mm_error("File number is not open");
+    if (mm_chan[fnbr].mode == MM_F_COM)         /* the bytes waiting */
+        return mm_com_waiting(fnbr);
     return (MMINTEGER)ftell(mm_chan[fnbr].f) + 1;      /* 1 based */
 }
 
@@ -1809,6 +2381,8 @@ MMINTEGER mm_lof(MMINTEGER fnbr)
     if (fnbr == 0) return 0;
     if (fnbr < 1 || fnbr > MM_MAXFILES || mm_chan[fnbr].mode == 0)
         MM_RAISEV("File number is not open", 0);
+    if (mm_chan[fnbr].mode == MM_F_COM)         /* the free TX buffer */
+        return MM_COM_TXBUF;
     f = mm_chan[fnbr].f;
     fflush(f);
     here = ftell(f);
@@ -1822,9 +2396,58 @@ void mm_seek(MMINTEGER fnbr, MMINTEGER pos)
 {
     if (fnbr < 1 || fnbr > MM_MAXFILES || mm_chan[fnbr].mode == 0)
         MM_RAISE("File number is not open");
+    if (mm_chan[fnbr].mode == MM_F_COM)
+        MM_RAISE("Not a file");
     if (pos < 1) pos = 1;
     fflush(mm_chan[fnbr].f);
     fseek(mm_chan[fnbr].f, (long)(pos - 1), SEEK_SET);
+}
+
+/* ---- Print Screen in a running program -------------------------------
+ *
+ * OPTION PRINTSCREEN ON (PicoMite cd8582c, misc/FileIO.c): while the
+ * program runs, the Print Screen key (0x9D, keyboard_maps.h) saves the
+ * screen as SCREEN_yyyymmdd_hhmmss.BMP in the current directory - .PNG
+ * after OPTION PRINTSCREEN FORMAT PNG - by saveimage -s, and the
+ * program never sees the key.  Off until the program turns it on, as
+ * there, where RUN turns it off.  FORMAT is a saved option on a
+ * PicoMite; a program here has nothing to save it in, so it lasts the
+ * run, and the editor's Print Screen always writes a BMP.
+ *
+ * PicoMite takes the key where it arrives, in the console's interrupt,
+ * and saves where the program can stop for it.  There is no interrupt
+ * here, so the key is taken where this runtime reads the console -
+ * INKEY$, ON KEY's look and INPUT - and while it is on, the statement
+ * poll looks at the console every 5 ms (mm_prtscr_poll, from mmb_int.h).
+ * That is what makes a program that reads no keys at all answer it.
+ * Ctrl-\, PicoMite's other Print Screen key, is not one here: it stays
+ * the kernel's emergency break (Peter, 2026-11-14: Print Screen only).
+ *
+ * The save raises nothing and leaves MM.ERRNO and MM.ERRMSG$ alone, as
+ * PicoMite's FileTry does: a full card must not stop a program that
+ * never asked for a file. */
+#define MM_PRTSCR 0x9D
+static int mm_ps_on, mm_ps_png, mm_ps_pending;
+static void mm_ps_run(char *const argv[]);    /* with mm_run_exec */
+
+/* OPTION PRINTSCREEN OFF (0), ON (1), FORMAT BMP (2), FORMAT PNG (3) */
+void mm_prtscr(MMINTEGER op)
+{
+    if (op == 0)
+        mm_ps_on = mm_ps_pending = 0;
+    else if (op == 1)
+        mm_ps_on = 1;
+    else
+        mm_ps_png = (op == 3);
+}
+
+static void mm_ps_save(void)
+{
+    static char *av_bmp[] = {"saveimage", "-s", NULL};
+    static char *av_png[] = {"saveimage", "-s", "-p", NULL};
+
+    mm_ps_pending = 0;
+    mm_ps_run(mm_ps_png ? av_png : av_bmp);
 }
 
 /* ---- reading --------------------------------------------------------
@@ -1836,6 +2459,8 @@ static int mm_getc(MMINTEGER fnbr)
     MMChan *ch;
     if (fnbr == 0) return fgetc(stdin);
     ch = mm_ch(fnbr, 0);
+    if (ch && ch->mode == MM_F_COM)
+        return mm_com_getc(fnbr);       /* -1: nothing waiting */
     return ch ? fgetc(ch->f) : -1;
 }
 
@@ -1950,12 +2575,36 @@ static void mm_readline(MMINTEGER fnbr, char *dst)
          * the duration and let its editor do the work, which is what a
          * program that never claimed the screen wants. */
         mm_raw_release();
+        /* THREAD: the other threads run until the line comes - unless
+         * stdio holds some of it already, which poll cannot see, and
+         * which only the C library can say: glibc's and msvcrt's */
+#if defined(__GLIBC__)
+        if (stdin->_IO_read_ptr >= stdin->_IO_read_end)
+            (void)mmx_io_wait(0, -1);
+#elif defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+        if (stdin->_cnt <= 0)
+            (void)mmx_io_wait(0, -1);
+#endif
     }
     for (;;) {
         c = mm_getc(fnbr);
+        if (c == EOF && mm_is_com(fnbr)) {
+            /* MMgetline on a serial port: nothing yet is not the end,
+               the line is, and a NUL is dropped */
+            mm_com_idle();
+            if (mm_poisoned()) break;
+            continue;
+        }
         if (c == EOF) break;
+        if (c == 0 && mm_is_com(fnbr)) continue;
         if (c == '\r') continue;
         if (c == '\n') break;
+        /* the console's own editor has the line, so Print Screen can
+           only be kept out of it, and the screen saved once it ends */
+        if (c == MM_PRTSCR && fnbr == 0 && mm_ps_on) {
+            mm_ps_pending = 1;
+            continue;
+        }
         if (n < MM_STRLEN) dst[++n] = (char)c;
         else { mm_error("Line is too long"); break; }
     }
@@ -1963,6 +2612,8 @@ static void mm_readline(MMINTEGER fnbr, char *dst)
     dst[n + 1] = 0;
     if (fnbr == 0)
         mm_raw_resume();        /* only if a key reader had it */
+    if (fnbr == 0 && mm_ps_pending)
+        mm_ps_save();
 }
 
 char *mm_getline(MMINTEGER fnbr)
@@ -2193,7 +2844,10 @@ static void mm_dirsplit(const char *spec)
     char c[MM_STRSZ];
     int i, n;
 
-    strncpy(c, mm_cstr(spec), sizeof c - 1);
+    /* through mm_fname, as every other file name is: DIR$ of "A:/" plus
+       a star, and FILES "B:*", found nothing while DIR$("*") listed
+       the files */
+    strncpy(c, mm_fname(spec), sizeof c - 1);
     c[sizeof c - 1] = 0;
     n = (int)strlen(c);
     for (i = n - 1; i >= 0 && c[i] != '/'
@@ -2546,6 +3200,8 @@ static void mm_pause_raw(MMFLOAT ms);
 void mm_pause(MMFLOAT ms)
 {
     mm_gflush();
+    if (ms >= 0 && mmx_pausing(ms))     /* THREAD: the others run meanwhile */
+        return;
     mm_pause_raw(ms);
 }
 
@@ -2695,6 +3351,8 @@ void mm_ls_print(MMINTEGER fnbr, const MMINTEGER *a, int nl)
        scratch buffer per character */
     if (fnbr == 0) {
         for (i = 0; i < n; i++) mm_putc((unsigned char)p[i]);
+    } else if (mm_is_com(fnbr)) {
+        for (i = 0; i < n; i++) mm_outc(fnbr, (unsigned char)p[i]);
     } else {
         FILE *f = mm_ls_file(fnbr);
         if (!f) return;
@@ -2710,7 +3368,12 @@ MMINTEGER mm_ls_input(MMINTEGER *a, int cells, MMINTEGER fnbr, MMINTEGER n)
     if (n < 0) n = 0;
     if (n > MM_LS_CAP(cells))
         MM_RAISEV("Long string is too small for this operation", 0);
-    {
+    if (mm_is_com(fnbr)) {             /* what is waiting, up to n */
+        int c;
+
+        for (got = 0; got < n && (c = mm_com_getc(fnbr)) >= 0; got++)
+            MM_LS_DATA(a)[got] = (char)c;
+    } else {
         FILE *f = mm_ls_file(fnbr);
         if (!f) return 0;
         got = (MMINTEGER)fread(MM_LS_DATA(a), 1, (size_t)n, f);
@@ -3120,13 +3783,22 @@ MMFLOAT mm_ver(void) { return MM_VERSION; }
 
 static char mm_devbuf[MM_STRSZ];
 
-/* MM.DEVICE$ is "Fuzix" - the firmware, and nothing else.
+/* MM.DEVICE$ is "Fuzix" on the board and "PicoMitePC" on a PC (pc3host,
+ * PC_HOST), Peter's choice of 26 Nov 2026: a PC has the VGA and HDMI
+ * framebuffer model - framebuffers 2 and T, the layers shown live - so
+ * there a program's test for "PicoMite" in the name finds it and that
+ * path runs.  The board has the LCD model and keeps the answer that
+ * every such question is no.
+ *
+ * Before that, "Fuzix" - the firmware, and nothing else - on both.
  *
  * MMBasic answers with the build ("PicoMiteVGA", "PicoMiteHDMIUSB"), and
  * a program's whole use of it is to pick a path: Lazer-Cycle asks
  * InStr(Mm.Device$, "PicoMite"), Pico-Frog asks for "VGA" or "HDMI".
- * Every one of those questions has the answer "no" here, and one word
- * says so cleanly enough to test with a plain comparison.
+ * On the board every one of those questions has the answer "no", and
+ * one word says so cleanly enough to test with a plain comparison.  On
+ * a PC the first finds "PicoMite"; "VGA", "HDMI" and a plain
+ * = "PicoMite" (the LCD build's name) still answer no.
  *
  * WHICH machine it is has moved to MM.INFO(PLATFORM), which is where
  * MMBasic keeps it too - DEVICE is the firmware, PLATFORM is the board.
@@ -3137,18 +3809,28 @@ static char *mm_dev_name(int n)
     char t[8];
 
     (void)n;
+#ifdef PC_HOST
+    (void)t;
+    mm_ssetc(mm_devbuf, "PicoMitePC");
+#else
     t[0] = 'F'; t[1] = 'u'; t[2] = 'z'; t[3] = 'i'; t[4] = 'x'; t[5] = 0;
     mm_ssetc(mm_devbuf, t);
+#endif
     return mm_devbuf;
 }
 
 /* MM.INFO(PLATFORM) - "PC2" or "PC3", the number the boot banner prints
-   and the one PICOIOC_BOARD answers with. */
+   and the one PICOIOC_BOARD answers with.  4 is the Olimex RP2350pc, and
+   its name is PicoMite's for it (OPTION RESET RP2350PC). */
 char *mm_platform(void)
 {
-    char t[8];
+    char t[10];
     int n = mm_board_no();
 
+    if (n == 4) {
+        mm_ssetc(mm_devbuf, "RP2350PC");
+        return mm_devbuf;
+    }
     t[0] = 'P'; t[1] = 'C'; t[2] = (char)('0' + (n < 2 || n > 9 ? 3 : n));
     t[3] = 0;
     mm_ssetc(mm_devbuf, t);
@@ -3259,7 +3941,11 @@ void mm_fatal(const char *msg)
     mm_gflush();
     fflush(stdout);
     mm_raw_release();           /* the shell gets its terminal back */
-    fprintf(stderr, "\r\nError: %s\r\n", msg);
+    if (mmx_cur)
+        fprintf(stderr, "\r\nError in thread %d: %s\r\n", mmx_cur, msg);
+    else
+        fprintf(stderr, "\r\nError: %s\r\n", msg);
+    mmx_stopped();              /* where each THREAD was */
     exit(1);
 }
 
@@ -3284,7 +3970,11 @@ void mm_error(const char *msg)
     mm_gflush();
     fflush(stdout);
     mm_raw_release();           /* the shell gets its terminal back */
-    fprintf(stderr, "\r\nError: %s\r\n", msg);
+    if (mmx_cur)
+        fprintf(stderr, "\r\nError in thread %d: %s\r\n", mmx_cur, msg);
+    else
+        fprintf(stderr, "\r\nError: %s\r\n", msg);
+    mmx_stopped();              /* where each THREAD was */
     exit(1);
 }
 
@@ -3746,21 +4436,99 @@ static int mm_esc_decode(void)
 #endif
 
 /*
- * Decoded keys waiting to be read, in front of mm_kq's raw bytes.
+ * Decoded keys waiting to be read, in front of mm_kq's raw bytes: the
+ * program's keyboard buffer, which INKEY$ and INPUT read first.
  *
- * ON KEY's SPECIFIC form has to look at a key to know whether it is the
- * one - and MMBasic's console ISR consumes the selected key so it never
- * reaches the buffer, while everything else does reach it
- * (PicoMite.c:932-935).  There is no ISR here, so the poll decodes a key
- * and, when it does not match, leaves it HERE for INKEY$ to find.  That
- * is what keeps the two forms' promises: the selected key vanishes, any
- * other key is still there for the program.
+ * MMBasic's console ISR looks at each key ONCE, as it arrives
+ * (input/Keyboard.c): ON KEY k's k, while that is armed, is taken and
+ * marks the handler due (Keycomplete), and never reaches the buffer;
+ * every other key goes into the buffer and is never looked at again.
+ * There is no ISR here, so a key "arrives" when this runtime first reads
+ * it from the console - mm_key_arrive, below, which every reader goes
+ * through - and the same test is made there.  ON KEY's poll reads
+ * whatever has come into this queue, so k behind an unread key still
+ * fires, as it does there.
  *
- * Eight is generous: the poll never stacks them up, because it peeks at
- * what is already waiting rather than decoding another.
+ * Arming ON KEY k first reads everything already typed into this queue,
+ * unchecked (mm_key_select): those keys came before it, and on a PicoMite
+ * they are in the buffer, not counted (641d043).  Without that, a k typed
+ * before the ON KEY fired the handler as soon as it was armed.
+ *
+ * 64 rather than PicoMite's 256-byte ring: a key read in when the queue
+ * is full is not lost, it waits at the console.
  */
-static int mm_kfifo[8];
+#define MM_KFIFO 64
+static int mm_kfifo[MM_KFIFO];
 static int mm_kfn;
+static int mm_ksel;             /* ON KEY k's k while it is armed, else 0 */
+static int mm_khit;             /* k has come: the handler is due */
+
+#if !defined(_WIN32) || defined(PC_HOST)
+static int mm_key_console(void);
+#endif
+
+/* The next key from the console, taken as the ISR takes it: Print
+ * Screen under OPTION PRINTSCREEN and ON KEY's k are not keys and never
+ * reach the program.  -1 for none waiting. */
+static int mm_key_arrive(void)
+{
+#if !defined(_WIN32) || defined(PC_HOST)
+    int c;
+
+    for (;;) {
+        c = mm_key_console();
+        if (c < 0)
+            return -1;
+        if (c == MM_PRTSCR && mm_ps_on) {
+            mm_ps_pending = 1;          /* see mm_prtscr */
+            continue;
+        }
+        if (mm_ksel && c == mm_ksel) {
+            mm_khit = 1;
+            continue;
+        }
+        return c;
+    }
+#else
+    return _kbhit() ? (int)(unsigned char)_getch() : -1;
+#endif
+}
+
+/* Everything waiting at the console into the queue, as far as it goes. */
+static void mm_key_gather(void)
+{
+    int c;
+
+    while (mm_kfn < MM_KFIFO && (c = mm_key_arrive()) >= 0)
+        mm_kfifo[mm_kfn++] = c;
+}
+
+/* ON KEY k armed (k) or turned off (0) - cmd_on.  From off to on, what
+ * was typed before goes into the queue unchecked and a pending k is
+ * forgotten; re-arming keeps one, as PicoMite does (641d043). */
+void mm_key_select(MMINTEGER k)
+{
+    if (k && !mm_ksel) {
+        mm_khit = 0;
+        mm_key_gather();                /* mm_ksel is still 0 here */
+    }
+    mm_ksel = (int)k;
+    if (!k)
+        mm_khit = 0;
+}
+
+/* ON KEY k's test in the statement poll: read what has come since, and
+ * say whether k was among it.  The flag is cleared, as checkdetail-
+ * interrupts clears Keycomplete. */
+MMINTEGER mm_key_hit(void)
+{
+    mm_gflush();                /* as the peek it replaces: see mm_pause */
+    mm_key_gather();
+    if (!mm_khit)
+        return 0;
+    mm_khit = 0;
+    return 1;
+}
 
 /* The next decoded key without consuming it, or 0 for none.  Decodes one
  * from the console only when the queue is empty. */
@@ -3808,13 +4576,71 @@ void mm_key_drop(void)
     mm_kfn--;
 }
 
+/* OPTION PRINTSCREEN ON's part of the statement poll (mmb_int.h, every
+ * MM_INT_CON_US): read in what has come - mm_key_arrive takes a Print
+ * Screen out as it reads - and save if one came.  Every other key is
+ * queued for the program, behind or in front of it as it was typed. */
+void mm_prtscr_poll(void)
+{
+    if (!mm_ps_on)
+        return;
+    mm_key_gather();
+    if (mm_ps_pending)
+        mm_ps_save();
+}
+
+#if !defined(_WIN32) || defined(PC_HOST)
+/* One key from the console, decoded, or -1 for none waiting: the
+ * pushed-back bytes of a sequence the decoder did not know, then the
+ * terminal.  Read only through mm_key_arrive, which decides what is a
+ * key. */
+static int mm_key_console(void)
+{
+    struct termios raw;
+    int c, i;
+
+    if (mm_kqn) {                       /* an unrecognised sequence, byte by byte */
+        c = mm_kq[0];
+        for (i = 1; i < mm_kqn; i++)
+            mm_kq[i - 1] = mm_kq[i];
+        mm_kqn--;
+        return c;
+    }
+    if (!mm_raw_hold())
+        return -1;
+    c = mm_rd1();
+    if (c == 0x1b) {
+        /* Only now is it worth waiting: the rest of a sequence is
+         * already on its way, and 100ms is both long enough for a slow
+         * line and the gap that tells a bare ESC from the start of one.
+         * A program polling INKEY$ in a loop never reaches here unless
+         * a key was actually pressed. */
+        raw = mm_tty_raw;
+        raw.c_cc[VTIME] = 1;
+        if (tcsetattr(0, TCSANOW, &raw) == 0) {
+            c = mm_esc_decode();
+            tcsetattr(0, TCSANOW, &mm_tty_raw);
+        }
+#ifdef PC_HOST
+        /* No terminal to set the wait on, so the sequence came from the
+           window - and the server delivers one whole, so the rest is
+           already there to be read without waiting. */
+        else
+            c = mm_esc_decode();
+#endif
+    }
+    return c;
+}
+#endif
+
 char *mm_inkey(void)
 {
     char *t = mm_tmp();
+    int c;
 
     mm_gflush();                /* a read is a wait - see mm_pause */
-    /* Anything the ON KEY poll decoded and did not want comes back
-     * first, in order, ahead of the console itself. */
+    /* What the ON KEY poll read in and did not take comes back first,
+     * in order, ahead of the console itself. */
     if (mm_kfn) {
         int i;
         t[0] = 1;
@@ -3824,56 +4650,11 @@ char *mm_inkey(void)
         mm_kfn--;
         return t;
     }
-
-#if defined(_WIN32) && !defined(PC_HOST)
-    if (_kbhit()) {
+    c = mm_key_arrive();
+    if (c >= 0) {
         t[0] = 1;
-        t[1] = (char)_getch();
+        t[1] = (char)c;
     }
-#else
-    {
-        struct termios raw;
-        int c;
-
-        if (mm_kqn) {                   /* an unrecognised sequence, byte by byte */
-            int i;
-            t[0] = 1;
-            t[1] = (char)mm_kq[0];
-            for (i = 1; i < mm_kqn; i++)
-                mm_kq[i - 1] = mm_kq[i];
-            mm_kqn--;
-            return t;
-        }
-
-        if (!mm_raw_hold())
-            return t;
-        c = mm_rd1();
-        if (c == 0x1b) {
-            /* Only now is it worth waiting: the rest of a sequence is
-             * already on its way, and 100ms is both long enough for a
-             * slow line and the gap that tells a bare ESC from the
-             * start of one.  A program polling INKEY$ in a loop never
-             * reaches here unless a key was actually pressed. */
-            raw = mm_tty_raw;
-            raw.c_cc[VTIME] = 1;
-            if (tcsetattr(0, TCSANOW, &raw) == 0) {
-                c = mm_esc_decode();
-                tcsetattr(0, TCSANOW, &mm_tty_raw);
-            }
-#ifdef PC_HOST
-            /* No terminal to set the wait on, so the sequence came from
-               the window - and the server delivers one whole, so the
-               rest is already there to be read without waiting. */
-            else
-                c = mm_esc_decode();
-#endif
-        }
-        if (c >= 0) {
-            t[0] = 1;
-            t[1] = (char)c;
-        }
-    }
-#endif
     return t;
 }
 
@@ -3926,14 +4707,27 @@ static int mm_getkey_wait(void)
      */
     for (;;) {
         unsigned char b;
+        int n;
+
+        /* THREAD: the other threads run while nobody types; the blink's
+         * tenth of a second is the longest it waits before it looks */
+        if (mmx_io_wait(0, 100000) == 0) {
+            mm_curs_show((int)((mm_us_now() / 1000) % 1000) <= 650);
+            continue;
+        }
 #ifdef _WIN32
-        int n = pc3w_read(0, &b, 1);    /* the console, VMIN/VTIME honoured */
+        n = pc3w_read(0, &b, 1);        /* the console, VMIN/VTIME honoured */
 #else
-        int n = (int)read(0, &b, 1);
+        n = (int)read(0, &b, 1);
 #endif
 
         if (n == 1) {
             c = (int)b;
+            /* INPUT's wait is where PicoMite's MMgetline saves it */
+            if (c == MM_PRTSCR && mm_ps_on) {
+                mm_ps_save();
+                continue;
+            }
             break;
         }
         if (n < 0 && errno != EINTR)
@@ -3949,6 +4743,12 @@ static int mm_getkey_wait(void)
      * up and nothing to put back. */
     if (c == 0x1b)
         c = mm_esc_decode();
+    /* ON KEY k's k is not a key here either: the ISR takes it in the
+       middle of an INPUT too, and the handler runs after (mm_key_arrive) */
+    if (mm_ksel && c == mm_ksel) {
+        mm_khit = 1;
+        return mm_getkey_wait();
+    }
     return c;
 }
 #endif
@@ -3961,7 +4761,8 @@ static int mm_getkey_wait(void)
  * setmode() opens with closeframebuffer('A') for exactly that reason,
  * and the kernel drops its side of the claim in display_gfx_mode();
  * this keeps the two in step, so a stale "already exists" cannot outlive
- * the buffer.
+ * the buffer - every buffer, F and the layers alike: the kernel drops
+ * them all.
  *
  * mm_fb_cls is called from mm_cls, just below. */
 static void mm_fb_forget(void);
@@ -4038,6 +4839,13 @@ MMINTEGER mm_run_exec(void)
     return -1;
 }
 
+/* Print Screen's save has nothing to run here either, and says nothing
+   (see mm_prtscr). */
+static void mm_ps_run(char *const argv[])
+{
+    (void)argv;
+}
+
 MMINTEGER mm_run_bg(void)
 {
     mm_error("running a program needs the native runtime");
@@ -4084,6 +4892,7 @@ MMINTEGER mm_play_stop(void)
 
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 /*
@@ -4275,6 +5084,8 @@ MMINTEGER mm_run_exec(void)
     int status = 0;
     pid_t pid;
 
+    if (mmx_in_thread())
+        return -1;
     if (mm_run_nargs == 0) {
         mm_error("no program named");
         return -1;
@@ -4359,12 +5170,46 @@ MMINTEGER mm_run_exec(void)
     }
     return 0;
 }
+
+/* Print Screen's save (mm_prtscr): mm_run_exec without the BASIC
+   errors, and with the child's output thrown away - a failure has
+   nowhere to go but over the program's own screen. */
+static void mm_ps_run(char *const argv[])
+{
+    int status;
+    pid_t pid;
+
+    fflush(stdout);
+    mm_gflush();
+#if defined(MM_PC3) || defined(__FUZIX__)
+    sync();
+#endif
+    pid = fork();
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+
+        if (fd >= 0) {
+            dup2(fd, 1);
+            dup2(fd, 2);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (pid > 0)
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+#if defined(MM_PC3) || defined(__FUZIX__)
+    sync();
+#endif
+}
 #else
 MMINTEGER mm_run_exec(void)
 {
     int status = 0;
     int pid;
 
+    if (mmx_in_thread())
+        return -1;
     if (mm_run_nargs == 0) {
         mm_error("no program named");
         return -1;
@@ -4394,6 +5239,24 @@ MMINTEGER mm_run_exec(void)
         return -1;
     }
     return 0;
+}
+
+/* Print Screen's save: the POSIX one above says why it is quiet.
+   Windows gives no way to send the child's error stream elsewhere,
+   so only its output is thrown away. */
+static void mm_ps_run(char *const argv[])
+{
+    int status, pid, fd;
+
+    fflush(stdout);
+    mm_gflush();
+    fd = open("NUL", O_WRONLY);
+    pid = pc3w_spawn(argv[0], argv, -1, fd, 0, NULL);
+    if (fd >= 0)
+        close(fd);
+    if (pid >= 0)
+        while (pc3w_wait(pid, &status, 0) < 0)
+            ;
 }
 #endif
 
@@ -4664,6 +5527,36 @@ void mm_bbc_quiet(void)
         mm_sys_ioctl(mm_snd_fd, MM_SNDIOC_QUIET, 0);
 }
 
+/* MM.INFO(BBC BUFFER [channel]) (PicoMite 6f263f7, BBCSoundFree): how
+ * many more notes a channel's queue takes before PLAY BBC SOUND waits -
+ * the kernel's ADVAL(-5) to (-8) - or, for -1 (no channel), the fewest
+ * of the four.  Without a sound device the queues are empty, 16 free,
+ * as the firmware answers before its engine exists. */
+#define MM_PICOIOC_ADVAL 0x0009         /* pico_ioctl.h is the authority */
+
+MMINTEGER mm_bbc_free(MMINTEGER chan)
+{
+    int i, n, f, least = MM_BBC_QLEN;
+
+    if (chan < -1 || chan > 3)
+        MM_RAISEV("Number out of bounds", 0);
+    if (mm_snd_fd == -2)
+        mm_snd_fd = mm_sys_open();
+    if (mm_snd_fd < 0)
+        return MM_BBC_QLEN;
+    for (i = 0; i < 4; i++) {
+        if (chan >= 0 && i != chan)
+            continue;
+        n = -5 - i;
+        f = mm_sys_ioctl(mm_snd_fd, MM_PICOIOC_ADVAL, &n);
+        if (f < 0)
+            return MM_BBC_QLEN;
+        if (f < least)
+            least = f;
+    }
+    return least;
+}
+
 #else
 
 MMINTEGER mm_play_owner(void) { return 0; }
@@ -4698,6 +5591,13 @@ MMINTEGER mm_bbc_env(MMINTEGER lo, MMINTEGER hi)
 }
 
 void mm_bbc_quiet(void) { }
+
+MMINTEGER mm_bbc_free(MMINTEGER chan)
+{
+    if (chan < -1 || chan > 3)
+        MM_RAISEV("Number out of bounds", 0);
+    return MM_BBC_QLEN;
+}
 
 #endif
 
@@ -4873,7 +5773,10 @@ void *mm_lheap(unsigned long n)
     unsigned long need = ((n ? n : 1ul) + 7ul) & ~7ul;
     void *p;
 
-    if (need <= (unsigned long)MM_LARENA - mm_ltop) {
+    /* the main program's alone: frames are a stack, and a THREAD's
+       would interleave with them - a thread's come from the heap and
+       are listed with it (mmb_thread.c) */
+    if (mmx_cur == 0 && need <= (unsigned long)MM_LARENA - mm_ltop) {
         p = mm_lpool.b + mm_ltop;
         mm_ltop += need;
         memset(p, 0, (size_t)(n ? n : (unsigned long)1));
@@ -4884,6 +5787,7 @@ void *mm_lheap(unsigned long n)
         mm_fatal("out of memory for LOCAL arrays and strings");
     else
         memset(p, 0, n ? n : (unsigned long)1);
+    mmx_lf_push(p);
     return p;
 }
 
@@ -4893,6 +5797,7 @@ void mm_lfree(void *p)
         mm_ltop = (unsigned long)((char *)p - mm_lpool.b);
         return;
     }
+    mmx_lf_pop(p);
     free(p);
 }
 
@@ -5280,9 +6185,25 @@ void mm_map(MMINTEGER index, MMINTEGER rgb)
         mm_error("MAP needs a 16-colour mode");
 }
 
+#ifdef PC_HOST
+/*
+ * MMBasic's MAP SET and MAP RESET wait for the top of the frame, and so
+ * does the board's kernel (display_gfx_remap_apply); pc3d answers at
+ * once, since it cannot stop its other clients for a frame.  So on a PC
+ * the wait is here, as MERGE's is - in slices, with the program off the
+ * processor.  A program paced by MAP SET, as warp_demo.bas's scenes are,
+ * ran as fast as it could without it.
+ */
+static void mm_fb_vsync_wait(void);     /* with FRAMEBUFFER, at the end */
+#define mm_map_wait() mm_fb_vsync_wait()
+#else
+#define mm_map_wait() ((void)0)
+#endif
+
 void mm_map_set(void)
 {
     mm_pix_drain();             /* palette applied after the pixels it recolours */
+    mm_map_wait();
     if (mm_gfx_open() >= 0 &&
         mm_sys_ioctl(mm_gfx_fd, MM_GFX_MAPCTL, (void *)0L) < 0)
         mm_error("MAP needs a 16-colour mode");
@@ -5291,6 +6212,7 @@ void mm_map_set(void)
 void mm_map_reset(void)
 {
     mm_pix_drain();             /* as mm_map_set */
+    mm_map_wait();
     if (mm_gfx_open() >= 0 &&
         mm_sys_ioctl(mm_gfx_fd, MM_GFX_MAPCTL, (void *)1L) < 0)
         mm_error("MAP needs a 16-colour mode");
@@ -5331,6 +6253,7 @@ void mm_font(MMINTEGER font, MMINTEGER scale)
  */
 MMINTEGER mm_fontwidth(void)  { return (MMINTEGER)mm_gcw * mm_gscale; }
 MMINTEGER mm_fontheight(void) { return (MMINTEGER)mm_gch * mm_gscale; }
+MMINTEGER mm_font_no(void) { return (MMINTEGER)mm_gfont; }
 
 void mm_font_cur(MMINTEGER *font, MMINTEGER *scale)
 {
@@ -5691,6 +6614,7 @@ void mm_mode(MMINTEGER n)
      * from the glyph engine above.  Back in MODE 1 the console IS the
      * screen again, and the mirror follows the SCREEN bit as before. */
     mm_con_mirror(mm_gon ? 0 : (mm_console_opt & 2));
+    mmx_mode_all();             /* every THREAD has the new mode's */
 }
 
 /* mm_pixel is with the batch machinery below: it is an append now. */
@@ -5706,8 +6630,12 @@ MMINTEGER mm_pixel_get(MMINTEGER x, MMINTEGER y)
      * two implementations of that is a silent divergence waiting to
      * happen. */
     mm_pix_drain();
+    /* MMBasic's colour for the pixel, not the screen's: in MODE 2 and 3
+     * fixed for each index whatever MAP has done, as ReadBuffer16's
+     * colours[] are (pico_ioctl.h, GFX_GETPIXEL_FIXED).  A kernel that
+     * does not know the flag takes only x and y. */
     r = mm_sys_ioctl(mm_gfx_fd, MM_GFXIOC_GETPIXEL,
-              (void *)(long)MM_GFX_PACK((int)x, (int)y));
+              (void *)(long)(MM_GFX_PACK((int)x, (int)y) | 0x01000000));
     return (r < 0) ? 0 : (MMINTEGER)r;  /* off-screen reads black */
 }
 
@@ -6259,7 +7187,7 @@ static int mm_have_fastclk(void)
         mm_fastclk = 0;
         if (mm_gfx_fd >= 0 &&
             mm_sys_ioctl(mm_gfx_fd, MM_PICOIOC_BOARD, &n) >= 0 &&
-            (n == 2 || n == 3))
+            n >= 2)             /* any board: the PC2, PC3 or Olimex */
             mm_fastclk = 1;
     }
     return mm_fastclk;
@@ -6827,6 +7755,7 @@ void mm_font(MMINTEGER font, MMINTEGER scale)
 
 MMINTEGER mm_fontwidth(void)  { return (MMINTEGER)mm_hcw * mm_hscale; }
 MMINTEGER mm_fontheight(void) { return (MMINTEGER)mm_hch * mm_hscale; }
+MMINTEGER mm_font_no(void) { return (MMINTEGER)mm_hfont; }
 
 /* No display to keep off, so nothing to ask the kernel for: stdout is
  * the only console there is here and it is already the serial one. */
@@ -6884,6 +7813,7 @@ void mm_mode(MMINTEGER n)
     }
     mm_host_mode = n;
     mm_fb_forget();
+    mmx_mode_all();             /* every THREAD has the new mode's */
 }
 
 MMINTEGER mm_hres(void) { return mm_host_mode == 2 ? 320 : 640; }
@@ -7028,14 +7958,50 @@ MMINTEGER mm_colour_index(MMINTEGER rgb)
 #define MM_FB_N 0
 #define MM_FB_F 1
 #define MM_FB_L 2                       /* the layer - MMBasic FRAMEBUFFER LAYER */
+#define MM_FB_2 3                       /* FRAMEBUFFER CREATE 2 */
+#define MM_FB_T 4                       /* FRAMEBUFFER LAYER TOP */
 
-/*	Two off-screen buffers now, created and closed separately as
- *	MMBasic creates and closes them: FRAMEBUFFER CREATE and CLOSE F for
- *	one, FRAMEBUFFER LAYER and CLOSE L for the other.  MERGE needs
- *	both, which is what MMBasic's own two NULL tests say. */
-static int mm_fb_made;                  /* CREATE done, CLOSE not yet */
-static int mm_fb_made_l;                /* LAYER done, CLOSE L not yet */
+/*	The off-screen buffers, created and closed separately as MMBasic
+ *	creates and closes them: F (CREATE) and L (LAYER) on every PC3, and
+ *	the VGA and HDMI PicoMite's 2 (CREATE 2) and T (LAYER TOP) where
+ *	the kernel has the memory for them, which is pc3host's.  There L
+ *	and T are shown live over the screen, as on that firmware, and
+ *	MERGE puts 2 over F; without a 2, MERGE puts L over F, MMBasic's
+ *	TFT model, and that L is merged rather than shown (display.h). */
+static unsigned char mm_fb_has[5];      /* [which]: created, not closed yet */
+static int mm_fb_lt;                    /* the layer's transparent index */
 static int mm_fb_wr = MM_FB_N;          /* where drawing goes now */
+
+/* What each buffer's absence is called: FRAMEBUFFER WRITE's and the
+ * raster commands' words */
+static const char *const mm_fb_absent[5] = {
+    "", "Frame buffer not created", "Layer not created",
+    "Frame buffer 2 not created", "Layer Top not created"
+};
+
+/* FRAMEBUFFER WARPH, WARPV, AFFINE and SPAN's one request.  Must match
+ * struct gfx_warp in pico_ioctl.h, which says what each field holds. */
+#define MM_GFXIOC_WARP 0x0045
+#define MM_WARP_H      0
+#define MM_WARP_V      1
+#define MM_WARP_AFFINE 2
+#define MM_WARP_SPAN   3
+#define MM_WARP_LEAVE  (-1)
+#define MM_WARP_WRAP   (-2)
+struct mm_gfx_warp {
+    unsigned char op, src, dst, outside;
+    unsigned short n, step;
+    int first, left, width, edge, trans;
+    const void *a[4];
+};
+
+/* BLIT RESIZE's.  Must match struct gfx_resize in pico_ioctl.h. */
+#define MM_GFXIOC_RESIZE 0x0046
+struct mm_gfx_resize {
+    unsigned char src, dst;
+    short trans;
+    int sx, sy, sw, sh, dx, dy, dw, dh;
+};
 
 #if defined(CMM2)
 #define MMB_CMM2_PART 3                 /* the CMM2's FRAMEBUFFER hooks: Applications/CC/cmm2/mmb_cmm2.c */
@@ -7059,12 +8025,13 @@ static int mm_fb_wr = MM_FB_N;          /* where drawing goes now */
  * takes it back on exit, exec or a mode change.  So CREATE is a claim
  * that can fail - no PSRAM on this board, or another program has it -
  * which is why this one returns a value and the rest do not. */
-static int mm_fb_open_hw(int claim, int which)
+static int mm_fb_open_hw(int claim, int which, int tcol)
 {
     if (mm_gfx_open() < 0)
         return -1;
+    /* tcol: a layer's transparent index, for pc3host's live layers */
     return mm_sys_ioctl(mm_gfx_fd, MM_GFXIOC_FBOPEN,
-                 (void *)(long)((which << 8) | claim));
+                 (void *)(long)((tcol << 16) | (which << 8) | claim));
 }
 
 static void mm_fb_sel_hw(int which)
@@ -7109,13 +8076,14 @@ static void mm_fb_vsync_wait(void)
             return;
 }
 
-static int mm_fb_merge_hw(int colour)
+static int mm_fb_merge_hw(int colour, int wait)
 {
     if (mm_gfx_open() < 0)
         return -1;
     /* The kernel merge no longer waits: the wait is here, where the
        program can be taken off the processor while it happens. */
-    mm_fb_vsync_wait();
+    if (wait)
+        mm_fb_vsync_wait();
     return mm_sys_ioctl(mm_gfx_fd, MM_GFXIOC_MERGE, (void *)(long)colour);
 }
 
@@ -7137,34 +8105,82 @@ static void mm_fb_paint_hw(MMINTEGER rgb)
     mm_gfx_rect(0, 0, (int)gi.width - 1, (int)gi.height - 1);
 }
 
-/* CREATE hands back a blank buffer, as MMBasic's memset does.  The
- * layer is static here and outlives the program that used it, so
- * without this a new program would start with the last one's picture. */
-static void mm_fb_clear_hw(int which)
+/* The screen's bits a pixel, and its size: what WARPH and the rest check
+ * their arguments against.  0 when there is no display to draw on. */
+static int mm_fb_depth_hw(int *w, int *h)
 {
+    struct mm_gfx_info gi;
+
+    if (mm_gfx_open() < 0 || mm_sys_ioctl(mm_gfx_fd, MM_GFXIOC_INFO, &gi) < 0)
+        return 0;
+    *w = gi.width;
+    *h = gi.height;
+    return gi.bpp;
+}
+
+/* CREATE hands back a blank buffer, as MMBasic's memset does, and a
+ * layer is filled with its transparent index, as MMBasic fills it, so a
+ * new one hides nothing.  The buffers are static here and outlive the
+ * program that used them, so without this a new program would start
+ * with the last one's picture.  In a 16-colour mode index i is drawn by
+ * the colour whose RGB121 bits are i (display_gfx_map); a one-bit mode
+ * fills with 0, as MMBasic's MODE 1 does. */
+static void mm_fb_clear_hw(int which, int idx)
+{
+    int w, h;
+    MMINTEGER rgb = 0;
+
+    if (idx && mm_fb_depth_hw(&w, &h) == 4)
+        rgb = ((idx & 8) ? 0x800000 : 0) | (((idx >> 1) & 3) << 14) |
+              ((idx & 1) << 7);
     mm_fb_sel_hw(which);
-    mm_fb_paint_hw(0);
+    mm_fb_paint_hw(rgb);
     mm_fb_sel_hw(mm_fb_wr);             /* back where the program was */
+}
+
+/* 0 done; -1 with errno, ENOTTY from a kernel without the call */
+static int mm_fb_warp_hw(struct mm_gfx_warp *g)
+{
+    if (mm_gfx_open() < 0)
+        return 0;
+    return mm_sys_ioctl(mm_gfx_fd, MM_GFXIOC_WARP, g);
+}
+
+static int mm_fb_resize_hw(struct mm_gfx_resize *g)
+{
+    if (mm_gfx_open() < 0)
+        return 0;
+    return mm_sys_ioctl(mm_gfx_fd, MM_GFXIOC_RESIZE, g);
 }
 
 #else   /* host: the rules still apply, there is just nothing behind them */
 
-static int mm_fb_open_hw(int claim, int w) { (void)claim; (void)w; return 0; }
+static int mm_fb_open_hw(int claim, int w, int t) { (void)claim; (void)w; (void)t; return 0; }
 static void mm_fb_sel_hw(int which)     { (void)which; }
 static void mm_fb_copy_hw(int s, int d) { (void)s; (void)d; }
-static int mm_fb_merge_hw(int colour)   { (void)colour; return 0; }
+static int mm_fb_merge_hw(int c, int w) { (void)c; (void)w; return 0; }
 static void mm_fb_wait_hw(void)         {}
-static void mm_fb_clear_hw(int which)   { (void)which; }
+static void mm_fb_clear_hw(int w, int i) { (void)w; (void)i; }
 static void mm_fb_paint_hw(MMINTEGER c) { (void)c; }
+/* MODE 1 is one bit a pixel, MODE 2 and 3 four, as on the PC3 */
+static int mm_fb_depth_hw(int *w, int *h)
+{
+    *w = (int)mm_hres();
+    *h = (int)mm_vres();
+    return mm_host_mode == 1 ? 1 : 4;
+}
+static int mm_fb_warp_hw(struct mm_gfx_warp *g) { (void)g; return 0; }
+static int mm_fb_resize_hw(struct mm_gfx_resize *g) { (void)g; return 0; }
 
 #endif
 
 /* MM.INFO(WRITEBUFF): where the picture being drawn is, as an address a
  * program can PEEK, POKE and MEMORY COPY - the firmware's WriteBuf.
- * pc3host maps pc3d's three buffers into the program (pc3_fb_map), N
- * then F then L, in this machine's packing, which for 4 bits a pixel
- * has the HIGH nibble the left pixel where a PicoMite has the low.
- * Nowhere else is the picture in a program's reach, and it says so. */
+ * pc3host maps pc3d's five buffers into the program (pc3_fb_map), N,
+ * F, L, 2 and T in that order, each in a PicoMite's own packing: at 4
+ * bits a pixel the LOW nibble is the left pixel, at 1 bit the leftmost
+ * is bit 0 (display_priv.h's PX4_ and PX1_ under PC_HOST).  Nowhere
+ * else is the picture in a program's reach, and it says so. */
 MMINTEGER mm_writebuff(void)
 {
 #ifdef PC_HOST
@@ -7180,8 +8196,8 @@ MMINTEGER mm_writebuff(void)
     }
     mm_fb_direct = 1;
     mm_gflush();                        /* what was asked for is there */
-    return (MMINTEGER)(base + (mm_fb_wr == MM_FB_F ? pool
-                               : mm_fb_wr == MM_FB_L ? 2 * pool : 0));
+    /* the block is N, F, L, 2, T: MM_FB_N to MM_FB_T in order */
+    return (MMINTEGER)(base + (unsigned long)mm_fb_wr * pool);
 #else
     MM_RAISEV("MM.INFO(WRITEBUFF) is not available on this machine", 0);
 #endif
@@ -7225,59 +8241,103 @@ static int mm_fb_cls(MMINTEGER rgb)
  * near MODE).  Nothing to release: the kernel has already dropped it. */
 static void mm_fb_forget(void)
 {
-    mm_fb_made = 0;
+    memset(mm_fb_has, 0, sizeof mm_fb_has);     /* display_gfx_mode drops all */
     mm_fb_wr = MM_FB_N;
 }
 
-/*	which is MM_FB_F for FRAMEBUFFER CREATE and MM_FB_L for
- *	FRAMEBUFFER LAYER.  Two buffers, created independently, as
- *	MMBasic creates them - and each hands back a BLANK one, because
- *	both are static here and outlive the program that used them. */
-void mm_fb_create(MMINTEGER which)
+/*	One buffer, created as MMBasic creates it, and handed back blank -
+ *	a layer filled with its transparent index tcol, which is checked
+ *	here, after "already exists", as LAYER's getint is. */
+static void mm_fb_make(int which, MMINTEGER tcol)
 {
-    int *made = (which == MM_FB_L) ? &mm_fb_made_l : &mm_fb_made;
+    static const char *const exists[5] = {
+        "", "Framebuffer already exists", "Layer already exists",
+        "Framebuffer 2 already exists", "Framebuffer already exists"
+    };
+    static const char *const unavail[5] = {
+        "", "Framebuffer not available", "Layer not available",
+        "Framebuffer 2 not available", "Layer Top not available"
+    };
+    int w, h;
 
     mm_pix_drain();             /* a layer claim must not strand queued pixels */
-    if (*made) {
-        mm_error(which == MM_FB_L ? "Layer already exists"
-                                  : "Framebuffer already exists");
+    if (which < MM_FB_F || which > MM_FB_T)
+        MM_RAISE("Invalid syntax");
+    if (mm_fb_has[which]) {
+        mm_error(exists[which]);
         return;
     }
-    if (mm_fb_open_hw(1, (int)which) < 0) {
-        mm_error(which == MM_FB_L ? "Layer not available"
-                                  : "Framebuffer not available");
+    if (mm_range(tcol, 0, 15))
+        return;
+    /* no MODE 1 scanout shows a top layer (StandardError 40) */
+    if (which == MM_FB_T && mm_fb_depth_hw(&w, &h) == 1)
+        MM_RAISE("Invalid for this screen mode");
+    if (mm_fb_open_hw(1, which, (int)tcol) < 0) {
+        mm_error(unavail[which]);
         return;
     }
-    *made = 1;
-    mm_fb_clear_hw((int)which);
+    mm_fb_has[which] = 1;
+    if (which == MM_FB_L)
+        mm_fb_lt = (int)tcol;
+    mm_fb_clear_hw(which, (int)tcol);
+}
+
+/*	FRAMEBUFFER CREATE (MM_FB_F) and CREATE 2 (MM_FB_2).  A LAYER from
+ *	a program translated before LAYER had its own call comes here too,
+ *	with index 0 transparent. */
+void mm_fb_create(MMINTEGER which)
+{
+    mm_fb_make((int)which, 0);
+}
+
+/*	FRAMEBUFFER LAYER [colour] (MM_FB_L) and LAYER TOP [colour]
+ *	(MM_FB_T): colour is the transparent index, 0 when left out. */
+void mm_fb_layer(MMINTEGER which, MMINTEGER colour)
+{
+    if (which != MM_FB_L && which != MM_FB_T)
+        MM_RAISE("Invalid syntax");
+    mm_fb_make((int)which, colour);
 }
 
 /* Closing one that was never created is deliberately quiet - MMBasic's
  * closeframebuffer simply finds nothing to free - because a program
- * that tidies up unconditionally at the end is the normal shape. */
+ * that tidies up unconditionally at the end is the normal shape.
+ * which 0 is a bare FRAMEBUFFER CLOSE: every buffer, as closeframebuffer
+ * ('A') closes them. */
 void mm_fb_close(MMINTEGER which)
 {
+    int w;
+
     mm_pix_drain();             /* as mm_fb_create */
-    mm_fb_open_hw(0, (int)which);   /* drops the claim AND the selection */
-    if (which == MM_FB_L)
-        mm_fb_made_l = 0;
-    else
-        mm_fb_forget();
-    if (mm_fb_wr == (int)which)
-        mm_fb_wr = MM_FB_N;
+    for (w = MM_FB_F; w <= MM_FB_T; w++) {
+        if (which ? w != which : !mm_fb_has[w])
+            continue;
+        mm_fb_open_hw(0, w, 0);         /* drops the claim AND the selection */
+        mm_fb_has[w] = 0;
+        if (mm_fb_wr == w)
+            mm_fb_wr = MM_FB_N;
+    }
+}
+
+/* 1 if a FRAMEBUFFER argument names a buffer there is; else raises */
+static int mm_fb_there(MMINTEGER which)
+{
+    if (which < MM_FB_N || which > MM_FB_T) {
+        mm_error("Invalid syntax");
+        return 0;
+    }
+    if (which != MM_FB_N && !mm_fb_has[which]) {
+        mm_error(mm_fb_absent[which]);
+        return 0;
+    }
+    return 1;
 }
 
 void mm_fb_write(MMINTEGER which)
 {
     mm_pix_drain();             /* pixels land in the layer that was selected when they were queued */
-    if (which == MM_FB_F && !mm_fb_made) {
-        mm_error("Frame buffer not created");
+    if (!mm_fb_there(which))
         return;
-    }
-    if (which == MM_FB_L && !mm_fb_made_l) {
-        mm_error("Layer not created");
-        return;
-    }
     mm_fb_sel_hw((int)which);
     mm_fb_wr = (int)which;
 }
@@ -7292,21 +8352,22 @@ MMINTEGER mm_fb_cur(void)
 
 void mm_fb_copy(MMINTEGER src, MMINTEGER dst, MMINTEGER wait)
 {
+    int w;
+
     mm_pix_drain();             /* a copy is a snapshot: what was drawn must be in it */
     if (src == dst) {
         mm_error("FRAMEBUFFER COPY source and destination are the same");
         return;
     }
-    /*	Either end may be the layer now, so what has to exist is
-     *	whatever this copy actually names. */
-    if ((src == MM_FB_F || dst == MM_FB_F) && !mm_fb_made) {
-        mm_error("Frame buffer not created");
+    /*	Either end may be any buffer, so what has to exist is whatever
+     *	this copy actually names - F first, as it always was. */
+    for (w = MM_FB_F; w <= MM_FB_T; w++)
+        if ((src == w || dst == w) && !mm_fb_has[w]) {
+            mm_error(mm_fb_absent[w]);
+            return;
+        }
+    if (!mm_fb_there(src) || !mm_fb_there(dst))
         return;
-    }
-    if ((src == MM_FB_L || dst == MM_FB_L) && !mm_fb_made_l) {
-        mm_error("Layer not created");
-        return;
-    }
     /*
      * ,B waits for vertical blanking, and ONLY when the destination is
      * the physical display.
@@ -7327,37 +8388,65 @@ void mm_fb_copy(MMINTEGER src, MMINTEGER dst, MMINTEGER wait)
 }
 
 /*
- *	FRAMEBUFFER MERGE [colour] - the layer over F, onto the screen,
- *	skipping the transparent index (0-15, default 0).
+ *	FRAMEBUFFER MERGE [colour] [, B] - one buffer over F, onto the
+ *	screen, skipping the transparent index (0-15).  flags: bit 0 the
+ *	colour was given, bit 1 the B.
  *
- *	MMBasic's TFT model exactly: neither source is touched, so a
- *	program can move something about in the layer and merge again
- *	without redrawing the background underneath it.
+ *	With a framebuffer 2 it is the VGA and HDMI PicoMite's MERGE: 2
+ *	over F, the colour 0 when left out and not looked at in MODE 1,
+ *	where the two are ORed, and a wait for the frame only with B.
  *
- *	The kernel does the compositing, and HOW depends on the depth of
- *	the mode: per nibble in MODE 2, where 4bpp packs two pixels to a
- *	byte, but per BIT in MODE 1, which is the one-bit console.  Keying
- *	nibbles there would read eight pixels as two 4-bit numbers and
- *	still draw a picture.  The range check below is MMBasic's 0-15
- *	whatever the mode, as MMBasic's is.
+ *	Without one it is MMBasic's TFT model: the layer over F, the
+ *	colour the layer's own when left out, and always at the top of the
+ *	frame.  Neither source is touched, so a program can move something
+ *	about in the layer and merge again without redrawing the background
+ *	underneath it.  The kernel does the compositing, and HOW depends on
+ *	the depth of the mode: per nibble in MODE 2, where 4bpp packs two
+ *	pixels to a byte, but per BIT in MODE 1, which is the one-bit
+ *	console.  The range check is MMBasic's 0-15 whatever the mode, as
+ *	MMBasic's is.
  */
-void mm_fb_merge(MMINTEGER colour)
+void mm_fb_merge2(MMINTEGER colour, MMINTEGER flags)
 {
+    int w, h;
+
     mm_pix_drain();             /* a merge is a snapshot, as a copy is */
+    if (mm_fb_has[MM_FB_2]) {
+        if (!mm_fb_has[MM_FB_F]) {
+            mm_error(mm_fb_absent[MM_FB_F]);
+            return;
+        }
+        if (!(flags & 1) || mm_fb_depth_hw(&w, &h) == 1)
+            colour = 0;
+        else if (mm_range(colour, 0, 15))
+            return;
+        if (mm_fb_merge_hw((int)colour, (flags & 2) != 0) < 0)
+            mm_error("Framebuffer merge failed");
+        return;
+    }
+    if (!(flags & 1))
+        colour = mm_fb_lt;
     if (colour < 0 || colour > 15) {
         mm_error("Number out of bounds");
         return;
     }
-    if (!mm_fb_made) {
-        mm_error("Frame buffer not created");
+    if (!mm_fb_has[MM_FB_F]) {
+        mm_error(mm_fb_absent[MM_FB_F]);
         return;
     }
-    if (!mm_fb_made_l) {
-        mm_error("Layer not created");
+    if (!mm_fb_has[MM_FB_L]) {
+        mm_error(mm_fb_absent[MM_FB_L]);
         return;
     }
-    if (mm_fb_merge_hw((int)colour) < 0)
+    if (mm_fb_merge_hw((int)colour, 1) < 0)
         mm_error("Framebuffer merge failed");
+}
+
+/* FRAMEBUFFER MERGE from a program translated before MERGE2: its colour
+ * was always given */
+void mm_fb_merge(MMINTEGER colour)
+{
+    mm_fb_merge2(colour, 1);
 }
 
 void mm_fb_wait(void)
@@ -7365,3 +8454,403 @@ void mm_fb_wait(void)
     mm_pix_drain();             /* a program that waits for blanking expects its drawing to be there */
     mm_fb_wait_hw();
 }
+
+/*
+ * FRAMEBUFFER WARPH, WARPV, AFFINE and SPAN - MMBasic V8's raster
+ * commands (the PicoMite's graphics/Warp.c, cmd_warp, cmd_affine and
+ * cmd_span):
+ *
+ *   WARPH  from, to, xoff%() [,step] [,first] [,phase] [,edge] [,transparent] [,rows%()]
+ *   WARPV  from, to, yoff%() [,step] [,first] [,phase] [,edge] [,transparent]
+ *   AFFINE from, to, u%(), v%(), du%(), dv%() [,step] [,first] [,left] [,width] [,edge] [,transparent]
+ *   SPAN   from, to, left%(), right%() [,step] [,first] [,fill] [,transparent] [,outside]
+ *
+ * The errors are MMBasic's, raised in its order: the mode, the two
+ * buffers, the arrays, then each optional argument as getint takes it.
+ * What the kernel is handed is already legal (pico_ioctl.h, struct
+ * gfx_warp), and the pixels are drawn there - display_warp.c, in pc3d
+ * on a PC.
+ *
+ * The translator passes each array as its first element and its count,
+ * or a NULL and -1 for one that is not an integer array, -2 for one with
+ * more than one dimension, so that the error comes when MMBasic's would.
+ * has's bit k says the k-th optional argument was given: a left-out one
+ * takes MMBasic's default.
+ */
+
+/* MMBasic's error() with % for each number */
+static void mm_fb_errf(const char *fmt, MMINTEGER a, MMINTEGER b,
+                       MMINTEGER c, MMINTEGER d)
+{
+    static char m[128];
+    MMINTEGER v[4];
+    char *p = m;
+    int k = 0;
+
+    v[0] = a, v[1] = b, v[2] = c, v[3] = d;
+    for (; *fmt && p < m + sizeof m - 24; fmt++)
+        if (*fmt == '%' && k < 4) {
+            mm_int_to_str(p, (long long)v[k++], 10);
+            p += strlen(p);
+        } else
+            *p++ = *fmt;
+    *p = 0;
+    mm_error(m);
+}
+
+/* parseintegerarray's refusal of argument argno; 1 when it raised */
+static int mm_fb_badarr(int argno, MMINTEGER cnt)
+{
+    if (cnt >= 0)
+        return 0;
+    mm_fb_errf(cnt == -1 ? "Argument % must be an integer array"
+                         : "Argument % must be a 1D integer point array",
+               argno, 0, 0, 0);
+    return 1;
+}
+
+/* The mode, first, as warp_depth is: 1 to go on with the screen's size
+ * in *w and *h, 0 when refused or there is no display to draw on. */
+static int mm_fb_rastermode(int *w, int *h)
+{
+    int bpp = mm_fb_depth_hw(w, h);
+
+    if (bpp == 0 || *w <= 0 || *h <= 0)
+        return 0;
+    if (bpp != 4) {
+        mm_error("Not available in mode 1");
+        return 0;
+    }
+    return 1;
+}
+
+/* An edge or fill colour, as getColour(p, 1) takes it: -1 or a colour.
+ * 1 when it raised. */
+static int mm_fb_colour(MMINTEGER c)
+{
+    return mm_range(c, -1, 0xFFFFFFF);
+}
+
+static void mm_fb_send(struct mm_gfx_warp *g, const char *what)
+{
+    static char m[64];
+
+    if (mm_fb_warp_hw(g) >= 0)
+        return;
+    strcpy(m, "FRAMEBUFFER ");
+    strcat(m, what);
+    strcat(m, errno == ENOTTY ? " is not available on this machine" : " failed");
+    mm_error(m);
+}
+
+/* The bands of n, step rows apart from first, that can reach rows 0 to
+ * h-1: the first in *b0, and how many.  AFFINE and SPAN take any array
+ * and any first; the kernel is sent only these. */
+static int mm_fb_onscreen(MMINTEGER n, MMINTEGER first, MMINTEGER step,
+                          int h, MMINTEGER *b0)
+{
+    MMINTEGER lo = first < 0 ? -first / step : 0, hi;
+
+    *b0 = 0;
+    if (first >= h)
+        return 0;
+    hi = (h - first + step - 1) / step;
+    if (hi > n)
+        hi = n;
+    *b0 = lo;
+    return hi > lo ? (int)(hi - lo) : 0;
+}
+
+#define MM_FB_WARP_FAR (1 << 24)        /* the PicoMite's WARP_FAR */
+
+void mm_fb_warp(MMINTEGER vertical, MMINTEGER src, MMINTEGER dst,
+                const MMINTEGER *off, MMINTEGER noff,
+                const MMINTEGER *rows, MMINTEGER nrows,
+                MMINTEGER step, MMINTEGER first, MMINTEGER phase,
+                MMINTEGER edge, MMINTEGER trans, MMINTEGER has,
+                MMINTEGER base)
+{
+    struct mm_gfx_warp g;
+    int w, h, bands, size, n, b, e, p, userows = (has & 32) != 0;
+    int *boff;
+
+    mm_pix_drain();             /* it reads what has been drawn */
+    if (!mm_fb_rastermode(&w, &h) || !mm_fb_there(src) || !mm_fb_there(dst))
+        return;
+    if (src == dst)
+        MM_RAISE("Same framebuffer");
+    if (mm_fb_badarr(3, noff))
+        return;
+    bands = vertical ? w : h;           /* the bands' dimension */
+    size = vertical ? h : w;            /* the offsets' */
+    n = (int)noff;
+    if (n < 1)
+        return;                         /* no array is empty: never */
+    if (!(has & 1))
+        step = 1;
+    else if (mm_range(step, 1, bands))
+        return;
+    if (!(has & 2))
+        first = 0;
+    else if (mm_range(first, 0, bands - 1))
+        return;
+    if (!(has & 4))
+        phase = 0;
+    if (!(has & 8))
+        edge = MM_WARP_WRAP;
+    else if (mm_fb_colour(edge))
+        return;
+    if (!(has & 16))
+        trans = -1;
+    else if (mm_range(trans, 0, 15))
+        return;
+    /* every element must start on the buffer */
+    if ((MMINTEGER)(n - 1) * step + first >= bands) {
+        mm_fb_errf(vertical ? "Array has % elements, step % from column % fits %"
+                            : "Array has % elements, step % from row % fits %",
+                   n, step, first, (bands - first + step - 1) / step);
+        return;
+    }
+    if (userows) {
+        if (mm_fb_badarr(9, nrows))
+            return;
+        if (nrows != n) {
+            mm_fb_errf("Row array has % elements, offset array has %", nrows, n, 0, 0);
+            return;
+        }
+        for (b = 0; b < n; b++)
+            if (rows[b] < -1 || rows[b] >= h) {
+                mm_fb_errf("Row array element % is %: rows are -1 to %",
+                           b + base, rows[b], h - 1, 0);
+                return;
+            }
+    }
+    /* band b takes element (b + phase) MOD n; an offset is reduced to 0
+     * to size-1 when wrapping and clamped to -size..size otherwise
+     * (anything further moves the whole band off) - warp_bands */
+    boff = (int *)malloc(sizeof(int) * (size_t)n * (userows ? 2 : 1));
+    if (boff == NULL)
+        MM_RAISE("Not enough memory");
+    p = (int)(phase % n);
+    if (p < 0)
+        p += n;
+    for (b = 0, e = p; b < n; b++, e = (e + 1 == n ? 0 : e + 1)) {
+        MMINTEGER o = off[e];
+
+        if (edge == MM_WARP_WRAP) {
+            o %= size;
+            if (o < 0)
+                o += size;
+        } else if (o > size)
+            o = size;
+        else if (o < -size)
+            o = -size;
+        boff[b] = (int)o;
+        if (userows)
+            boff[n + b] = (int)rows[e];
+    }
+    memset(&g, 0, sizeof g);
+    g.op = vertical ? MM_WARP_V : MM_WARP_H;
+    g.src = (unsigned char)src;
+    g.dst = (unsigned char)dst;
+    g.n = (unsigned short)n;
+    g.step = (unsigned short)step;
+    g.first = (int)first;
+    g.edge = (int)edge;
+    g.trans = (int)trans;
+    g.a[0] = boff;
+    g.a[1] = userows ? boff + n : NULL;
+    mm_fb_send(&g, vertical ? "WARPV" : "WARPH");
+    free(boff);
+}
+
+void mm_fb_affine(MMINTEGER src, MMINTEGER dst,
+                  const MMINTEGER *u, MMINTEGER nu,
+                  const MMINTEGER *v, MMINTEGER nv,
+                  const MMINTEGER *du, MMINTEGER ndu,
+                  const MMINTEGER *dv, MMINTEGER ndv,
+                  MMINTEGER step, MMINTEGER first, MMINTEGER left,
+                  MMINTEGER width, MMINTEGER edge, MMINTEGER trans,
+                  MMINTEGER has)
+{
+    struct mm_gfx_warp g;
+    MMINTEGER cnt[4], b0;
+    int w, h, i, n;
+
+    mm_pix_drain();
+    if (!mm_fb_rastermode(&w, &h) || !mm_fb_there(src) || !mm_fb_there(dst))
+        return;
+    if (src == dst)
+        MM_RAISE("Same framebuffer");
+    cnt[0] = nu, cnt[1] = nv, cnt[2] = ndu, cnt[3] = ndv;
+    for (i = 0; i < 4; i++) {           /* u, v, du, dv, as they are parsed */
+        if (mm_fb_badarr(3 + i, cnt[i]))
+            return;
+        if (i && cnt[i] != cnt[0]) {
+            mm_fb_errf("Array % has % elements, array 1 has %", i + 1, cnt[i], cnt[0], 0);
+            return;
+        }
+    }
+    if (!(has & 1))
+        step = 1;
+    else if (mm_range(step, 1, h))
+        return;
+    if (!(has & 2))
+        first = 0;
+    else if (mm_range(first, -MM_FB_WARP_FAR, MM_FB_WARP_FAR))
+        return;
+    if (!(has & 4))
+        left = 0;
+    else if (mm_range(left, -MM_FB_WARP_FAR, MM_FB_WARP_FAR))
+        return;
+    if (!(has & 8))
+        width = w;
+    else if (mm_range(width, 1, MM_FB_WARP_FAR))
+        return;
+    if (!(has & 16))
+        edge = MM_WARP_WRAP;
+    else if (mm_fb_colour(edge))
+        return;
+    if (!(has & 32))
+        trans = -1;
+    else if (mm_range(trans, 0, 15))
+        return;
+    n = mm_fb_onscreen(cnt[0], first, step, h, &b0);
+    if (n == 0)
+        return;
+    memset(&g, 0, sizeof g);
+    g.op = MM_WARP_AFFINE;
+    g.src = (unsigned char)src;
+    g.dst = (unsigned char)dst;
+    g.n = (unsigned short)n;
+    g.step = (unsigned short)step;
+    g.first = (int)(first + b0 * step);
+    g.left = (int)left;
+    g.width = (int)width;
+    g.edge = (int)edge;
+    g.trans = (int)trans;
+    g.a[0] = u + b0;
+    g.a[1] = v + b0;
+    g.a[2] = du + b0;
+    g.a[3] = dv + b0;
+    mm_fb_send(&g, "AFFINE");
+}
+
+void mm_fb_span(MMINTEGER src, MMINTEGER dst,
+                const MMINTEGER *lf, MMINTEGER nl,
+                const MMINTEGER *rt, MMINTEGER nr,
+                MMINTEGER step, MMINTEGER first, MMINTEGER fill,
+                MMINTEGER trans, MMINTEGER outside, MMINTEGER has)
+{
+    struct mm_gfx_warp g;
+    MMINTEGER b0;
+    int w, h, n;
+
+    mm_pix_drain();
+    if (!mm_fb_rastermode(&w, &h) || !mm_fb_there(src) || !mm_fb_there(dst))
+        return;
+    /* the source may be the destination: then only the fill is drawn */
+    if (mm_fb_badarr(3, nl) || mm_fb_badarr(4, nr))
+        return;
+    if (nr != nl) {
+        mm_fb_errf("Right array has % elements, left array has %", nr, nl, 0, 0);
+        return;
+    }
+    if (!(has & 1))
+        step = 1;
+    else if (mm_range(step, 1, h))
+        return;
+    if (!(has & 2))
+        first = 0;
+    else if (mm_range(first, -MM_FB_WARP_FAR, MM_FB_WARP_FAR))
+        return;
+    if (!(has & 4))
+        fill = -1;
+    else if (mm_fb_colour(fill))
+        return;
+    if (!(has & 8))
+        trans = -1;
+    else if (mm_range(trans, 0, 15))
+        return;
+    if (!(has & 16))
+        outside = 0;
+    else if (mm_range(outside, 0, 1))
+        return;
+    n = mm_fb_onscreen(nl, first, step, h, &b0);
+    if (n == 0)
+        return;
+    memset(&g, 0, sizeof g);
+    g.op = MM_WARP_SPAN;
+    g.src = (unsigned char)src;
+    g.dst = (unsigned char)dst;
+    g.outside = (unsigned char)outside;
+    g.n = (unsigned short)n;
+    g.step = (unsigned short)step;
+    g.first = (int)(first + b0 * step);
+    g.edge = (int)fill;
+    g.trans = (int)trans;
+    g.a[0] = lf + b0;
+    g.a[1] = rt + b0;
+    mm_fb_send(&g, "SPAN");
+}
+
+/*
+ * BLIT RESIZE src, dst, sx, sy, sw, sh, dx, dy, dw, dh [, transparent]
+ *
+ * The PicoMite's graphics/Blit.c, as fixed in V8.00.00b3: the source
+ * rectangle stretched or shrunk, nearest pixel, onto the destination's,
+ * which is cut to the buffer.  The checks are the reference's, in its
+ * order; trans is -1 when left out, as getint(-1, 15) allows anyway.
+ * The kernel does the pixels (display_warp.c), the 4-bit modes only.
+ */
+static MMINTEGER mm_resize_clamp(MMINTEGER v)   /* the reference's int */
+{
+    return v > (1 << 30) ? (1 << 30) : v < -(1 << 30) ? -(1 << 30) : v;
+}
+
+void mm_blit_resize(MMINTEGER src, MMINTEGER dst, MMINTEGER sx,
+                    MMINTEGER sy, MMINTEGER sw, MMINTEGER sh, MMINTEGER dx,
+                    MMINTEGER dy, MMINTEGER dw, MMINTEGER dh,
+                    MMINTEGER trans)
+{
+    struct mm_gfx_resize g;
+    static char m[64];
+    int w, h, bpp;
+
+    mm_pix_drain();             /* it reads what has been drawn */
+    if (src < MM_FB_N || src > MM_FB_T || dst < MM_FB_N || dst > MM_FB_T)
+        MM_RAISE("Invalid syntax");
+    bpp = mm_fb_depth_hw(&w, &h);
+    if (bpp == 0)
+        return;                         /* no display to draw on */
+    if (bpp != 4 && (src == MM_FB_N || dst == MM_FB_N))
+        MM_RAISE("N buffer requires RGB121 mode (MODE 2/3)");
+    if (src != MM_FB_N && !mm_fb_has[src])
+        MM_RAISE("Source buffer not created");
+    if (dst != MM_FB_N && !mm_fb_has[dst])
+        MM_RAISE("Destination buffer not created");
+    if (bpp != 4)
+        MM_RAISE("Invalid for this screen mode");
+    if (mm_range(trans, -1, 15))
+        return;
+    if (sw < 1 || sh < 1 || dw < 1 || dh < 1)
+        return;
+    if (sx < 0 || sy < 0 || sx + sw > w || sy + sh > h)
+        MM_RAISE("Number out of bounds");
+    memset(&g, 0, sizeof g);
+    g.src = (unsigned char)src;
+    g.dst = (unsigned char)dst;
+    g.trans = (short)trans;
+    g.sx = (int)sx, g.sy = (int)sy, g.sw = (int)sw, g.sh = (int)sh;
+    g.dx = (int)mm_resize_clamp(dx), g.dy = (int)mm_resize_clamp(dy);
+    g.dw = (int)mm_resize_clamp(dw), g.dh = (int)mm_resize_clamp(dh);
+    if (mm_fb_resize_hw(&g) < 0) {
+        strcpy(m, "BLIT RESIZE");
+        strcat(m, errno == ENOTTY ? " is not available on this machine"
+                                  : " failed");
+        mm_error(m);
+    }
+}
+
+/* ================= THREAD ========================================== */
+#include "mmb_thread.c"

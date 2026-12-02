@@ -1039,14 +1039,59 @@ void do_option(void)
             "DISK", "DISPLAY", "F1", "F5", "F6", "F7", "F8", "F9", "FAST",
             "GPS", "GUI", "HDMI", "HEARTBEAT", "KEYBOARD", "LCD", "LCD320",
             "LCDPANEL", "LIST", "LOCAL", "LOGGING", "MODBUFF", "MOUSE",
-            "PICO", "PIN", "PLATFORM", "POWER", "PROFILING", "PS2",
-            "PSRAM", "RESET", "RTC", "SCREEN", "SDCARD", "SERIAL",
+            "PICO", "PIN", "PLATFORM", "POWER", "PROFILING",
+            "PS2", "PSRAM", "RESET", "RTC", "SCREEN", "SDCARD", "SERIAL",
             "SYSTEM", "TELNET", "TFTP", "TOUCH", "TRACECACHE", "VCC",
             "VGA", "WEB", "WIFI", NULL
         };
         const char *name = (t->kind == T_ID) ? t->up : t->text;
         int k;
 
+        /* OPTION PICOMITE does nothing, whatever follows it, and says
+           nothing (PicoMite 1615889): Colour Maximite 2 programs carry
+           it, and a warning on every one of them would be noise. */
+        if (strcmp(name, "PICOMITE") == 0) {
+            skip_statement();
+            return;
+        }
+        /* OPTION PRINTSCREEN ON | OFF and FORMAT BMP | PNG (PicoMite
+           cd8582c, 0684c45): while it is on, the Print Screen key saves
+           the screen and the program never sees the key (mm_prtscr in
+           mmb_runtime.c).  The key is looked for by the statement poll,
+           so ON and OFF bring mmb_int.h and its poll sites in. */
+        if (strcmp(name, "PRINTSCREEN") == 0) {
+            cv.i++;
+            if (accept_kw("FORMAT")) {
+                if (accept_kw("PNG")) {
+                    emit("mm_prtscr(3);");
+                } else if (accept_kw("BMP")) {
+                    emit("mm_prtscr(2);");
+                } else {
+                    cv_note("Invalid syntax");
+                    skip_statement();
+                }
+            } else if (accept_kw("ON")) {
+                cv.uses_interrupts = 1;
+                emit("mm_prtscr(1);");
+                emit("mmi_prtscr(1);");
+            } else if (accept_kw("OFF")) {
+                cv.uses_interrupts = 1;
+                emit("mm_prtscr(0);");
+                emit("mmi_prtscr(0);");
+            } else {
+                cv_note("Invalid syntax");
+                skip_statement();
+            }
+            return;
+        }
+        /* OPTION MILLISECONDS adds .mmm to TIME$ there; here the clock
+           has whole seconds, which is a difference, so it says so. */
+        if (strcmp(name, "MILLISECONDS") == 0) {
+            cv_warn("OPTION MILLISECONDS is ignored: TIME$ keeps whole "
+                    "seconds on this machine");
+            skip_statement();
+            return;
+        }
         for (k = 0; config[k] != NULL; k++) {
             if (strcmp(name, config[k]) == 0) {
                 cv_warn("OPTION %s configures a PicoMite; it has no "
@@ -1277,8 +1322,9 @@ void do_declare(const char *kw)
 {
     const char *scope;
     int is_static;
-    int group_ty = TY_NONE;
-    struct tok *t;
+    int group_ty = TY_NONE, gsfx;
+    const char *group_stype = NULL;
+    struct tok *t, *t1;
 
     if (strcmp(kw, "CONST") == 0) {
         do_const();
@@ -1289,12 +1335,34 @@ void do_declare(const char *kw)
         cv_err("%s is only valid inside a SUB or FUNCTION", kw);
     is_static = (strcmp(kw, "STATIC") == 0);
 
-    /* optional leading type applying to the whole list */
+    /* optional leading type applying to the whole list: INTEGER,
+       FLOAT, STRING or a TYPE's name, after an optional AS - cmd_dim
+       steps over an AS first, so DIM AS INTEGER a, b is DIM INTEGER
+       a, b (FUZIX #45), and CheckIfTypeSpecified takes a TYPE too */
     t = peek(0);
+    t1 = peek(1);
+    if (t != NULL && t->kind == T_ID && strcmp(t->up, "AS") == 0
+        && t1 != NULL && t1->kind == T_ID
+        && (strcmp(t1->up, "INTEGER") == 0 || strcmp(t1->up, "FLOAT") == 0
+            || strcmp(t1->up, "STRING") == 0
+            || types_get(split_suffix(t1->text, &gsfx)) != NULL)) {
+        cv.i += 1;
+        t = t1;
+        t1 = peek(1);
+    }
     if (t != NULL && t->kind == T_ID
         && (strcmp(t->up, "INTEGER") == 0 || strcmp(t->up, "FLOAT") == 0
             || strcmp(t->up, "STRING") == 0))
         group_ty = type_word();
+    else if (t != NULL && t->kind == T_ID
+             && types_get(split_suffix(t->text, &gsfx)) != NULL
+             && t1 != NULL && t1->kind == T_ID) {
+        cv.i += 1;
+        group_stype = split_suffix(t->text, &gsfx);
+        if (is_static)
+            cv_err("STATIC of a TYPE is not translated "
+                   "yet; use DIM or LOCAL");
+    }
 
     for (;;) {
         char *canon;
@@ -1337,6 +1405,12 @@ void do_declare(const char *kw)
             expect_op(")");
         }
         ty = (sfx != TY_NONE) ? sfx : group_ty;
+        stype = group_stype;
+        if (stype != NULL && sfx != TY_NONE)
+            cv_err("'%s' has a type suffix but is "
+                   "declared AS a TYPE", canon);
+        if (stype != NULL && is_kw("AS", 0))
+            cv_err("a type is given twice for '%s'", canon);
         if (accept_kw("AS")) {
             struct tok *w = peek(0);
             int wsfx;
@@ -1391,18 +1465,31 @@ void do_declare(const char *kw)
            read. */
         alen = 0;
         if (accept_kw("LENGTH")) {
-            struct tok *v;
+            struct val v;
+            long long n;
 
             if (ty != TY_S)
                 cv_err("LENGTH is only for strings, and '%s' is not one",
                        canon);
-            v = nxt();
-            if (v->kind != T_NUM || strcmp(v->up, "I") != 0)
-                cv_err("LENGTH takes a literal integer");
-            else if (atoi(v->text) < 1 || atoi(v->text) > 255)
-                cv_err("LENGTH must be 1..255");
-            else if (ndims > 0 && atoi(v->text) < MM_STRLEN)
-                alen = atoi(v->text);
+            /* An expression, as cmd_dim takes it (PicoMite #104).  On an
+               array LENGTH sets the elements' spacing, so it has to be
+               known here: a literal or a CONST.  On a scalar it changes
+               nothing on this machine (decided 2026-10-21), so anything
+               goes.  Judged in the declaration pass, which is where the
+               spacing is recorded and where a CONST still carries its
+               literal text (the emit pass sees the #define's name) - so
+               refused with cv_note, as the constant-bounds refusal
+               below is. */
+            v = expr();
+            if (cv.mode == M_DECL) {
+                if (!const_int_value(v.code, &n)) {
+                    if (ndims > 0)
+                        cv_note("LENGTH of an array must be a constant");
+                } else if (n < 1 || n > 255)
+                    cv_note("LENGTH must be 1..255");
+                else if (ndims > 0 && n < MM_STRLEN)
+                    alen = (int)n;
+            }
         }
 
         if (cv.mode == M_DECL) {

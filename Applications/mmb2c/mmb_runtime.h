@@ -236,6 +236,7 @@ char *mm_str_i (MMINTEGER v, MMINTEGER m, MMINTEGER n, const char *pad);
 char *mm_hex   (MMINTEGER v, MMINTEGER width);
 char *mm_oct   (MMINTEGER v, MMINTEGER width);
 char *mm_bin   (MMINTEGER v, MMINTEGER width);
+char *mm_base_s(MMINTEGER base, MMINTEGER v, MMINTEGER width); /* BASE$ */
 
 /* BYTE(), TRIM$() and FIELD$() are in mmb_misc.h */
 char *mm_format(MMFLOAT val, const char *fmt);
@@ -266,6 +267,7 @@ char *mm_format(MMFLOAT val, const char *fmt);
 #define MM_F_OUTPUT 2
 #define MM_F_APPEND 3
 #define MM_F_RANDOM 4
+#define MM_F_COM    5   /* a serial port: OPEN "port:..." AS #n */
 
 void mm_open (const char *fname, int mode, MMINTEGER fnbr);
 void mm_close(MMINTEGER fnbr);
@@ -306,6 +308,15 @@ void mm_chdir (const char *path);
 char *mm_cwd  (void);
 char *mm_dir  (const char *spec, int type, int restart); /* DIR$()      */
 void mm_files (const char *spec);                        /* FILES       */
+/* OPEN "port:baud,buffer,interrupt,level,options" AS #n - a serial port
+ * (Serial.c SerialOpen).  handled: the translator read the spec (a
+ * literal) and has armed any interrupt it names.  mm_com_ready: -1 not
+ * an open port with an interrupt, 1 the bytes waiting have reached its
+ * level, 0 not - mmb_int.h's poll. */
+void mm_open_com(const char *spec, MMINTEGER fnbr, MMINTEGER handled);
+MMINTEGER mm_com_ready(MMINTEGER fnbr);
+void mm_list_serial(void);          /* LIST SERIAL PORTS */
+
 #define MM_DIR_FILE 0
 #define MM_DIR_DIR  1
 #define MM_DIR_ALL  2
@@ -389,6 +400,10 @@ MMINTEGER mm_snd_stop(void);
 MMINTEGER mm_bbc_sound(MMINTEGER chan, MMINTEGER amp, MMINTEGER pitch,
                        MMINTEGER dur);
 MMINTEGER mm_bbc_env(MMINTEGER lo, MMINTEGER hi);
+/* MM.INFO(BBC BUFFER [ch]): a queue's free note slots, -1 the fewest of
+ * the four; MM_BBC_QLEN is the kernel's SND_QLEN, the firmware's BBC_QLEN */
+#define MM_BBC_QLEN 16
+MMINTEGER mm_bbc_free(MMINTEGER chan);
 void mm_bbc_quiet(void);                 /* PLAY STOP: silence and flush */
 MMINTEGER mm_play_send(MMINTEGER op, MMINTEGER a, MMINTEGER b,
                        MMINTEGER p1, MMINTEGER p2, MMINTEGER p3);
@@ -432,10 +447,11 @@ void mm_mid_assign(char *dst, MMINTEGER start, MMINTEGER num, const char *repl);
  * path stays one call, rather than the caller fetching it first. */
 #define MM_CUR (-1)
 
-/* MODE n: 1 = 640x480 one bit, 2 = 320x240 sixteen colours.  The
- * PicoMite VGA numbering, which is also the first two HDMI modes - NOT
- * the kernel's own, where 0-5 are the BBC modes and the 320x240 screen
- * is 7.  The mapping is in mm_mode. */
+/* MODE n: 1 = 640x480 one bit, 2 = 320x240 sixteen colours, 3 =
+ * 640x480 sixteen colours (a PC's only; the board refuses it).  The
+ * PicoMite VGA and HDMI numbering - NOT the kernel's own, where 0-5 are
+ * the BBC modes, the 320x240 screen is 7 and the 640x480 one 8.  The
+ * mapping is in mm_mode. */
 void mm_mode(MMINTEGER n);
 /* COLOUR fg [, bg].  Pass MM_CUR as bg to leave the background alone.
  * The kernel holds one colour and knows nothing of a background; bg is
@@ -646,9 +662,13 @@ void mm_gtext(MMINTEGER x, MMINTEGER y, MMINTEGER font, MMINTEGER scale,
  * is also given up automatically when the program ends - nothing leaks
  * if it never calls CLOSE. */
 /* which: 1 = the F buffer (FRAMEBUFFER CREATE), 2 = the layer
- * (FRAMEBUFFER LAYER).  Created and closed separately, as MMBasic
- * creates and closes them. */
+ * (FRAMEBUFFER LAYER), 3 = framebuffer 2 (CREATE 2), 4 = the top layer
+ * (LAYER TOP); 2 and T only where the kernel has them, which is
+ * pc3host's.  Created and closed separately, as MMBasic creates and
+ * closes them; mm_fb_close(0) is a bare CLOSE, every one of them. */
 void mm_fb_create(MMINTEGER which);
+/* LAYER and LAYER TOP, with the transparent index (0-15, 0 if none) */
+void mm_fb_layer(MMINTEGER which, MMINTEGER colour);
 void mm_fb_close(MMINTEGER which);
 void mm_fb_write(MMINTEGER which);
 /* Where drawing goes right now (0 N, 1 F, 2 L) - so a primitive that
@@ -657,9 +677,45 @@ MMINTEGER mm_fb_cur(void);
 /* wait: non-zero for MMBasic's ",B" - start at the top of the frame */
 void mm_fb_copy(MMINTEGER src, MMINTEGER dst, MMINTEGER wait);
 void mm_fb_wait(void);
-/* MERGE: the layer over F onto the screen, skipping the transparent
- * index (0-15).  Neither source is changed. */
+/* MERGE: framebuffer 2 over F onto the screen if there is a 2, else the
+ * layer, skipping the transparent index (0-15).  Neither source is
+ * changed.  flags: 1 the colour was given, 2 the ",B".  mm_fb_merge is
+ * the call programs made before mm_fb_merge2, with the colour given. */
+void mm_fb_merge2(MMINTEGER colour, MMINTEGER flags);
 void mm_fb_merge(MMINTEGER colour);
+/* MMBasic V8's raster commands, FRAMEBUFFER WARPH / WARPV (vertical 0 /
+ * 1), AFFINE and SPAN, in the 16-colour modes.  Each array is its first
+ * element and its count; a NULL and -1 is an argument that was not an
+ * integer array, -2 one with more than one dimension, which raises
+ * MMBasic's error where MMBasic would.  Bit k of has: the k-th optional
+ * argument was given (WARP: step first phase edge transparent rows;
+ * AFFINE: step first left width edge transparent; SPAN: step first fill
+ * transparent outside).  base is OPTION BASE, for WARPH's row error. */
+void mm_fb_warp(MMINTEGER vertical, MMINTEGER src, MMINTEGER dst,
+                const MMINTEGER *off, MMINTEGER noff,
+                const MMINTEGER *rows, MMINTEGER nrows,
+                MMINTEGER step, MMINTEGER first, MMINTEGER phase,
+                MMINTEGER edge, MMINTEGER trans, MMINTEGER has,
+                MMINTEGER base);
+void mm_fb_affine(MMINTEGER src, MMINTEGER dst,
+                  const MMINTEGER *u, MMINTEGER nu,
+                  const MMINTEGER *v, MMINTEGER nv,
+                  const MMINTEGER *du, MMINTEGER ndu,
+                  const MMINTEGER *dv, MMINTEGER ndv,
+                  MMINTEGER step, MMINTEGER first, MMINTEGER left,
+                  MMINTEGER width, MMINTEGER edge, MMINTEGER trans,
+                  MMINTEGER has);
+void mm_fb_span(MMINTEGER src, MMINTEGER dst,
+                const MMINTEGER *lf, MMINTEGER nl,
+                const MMINTEGER *rt, MMINTEGER nr,
+                MMINTEGER step, MMINTEGER first, MMINTEGER fill,
+                MMINTEGER trans, MMINTEGER outside, MMINTEGER has);
+/* BLIT RESIZE src, dst, sx, sy, sw, sh, dx, dy, dw, dh [, t]: buffers as
+ * for FRAMEBUFFER, trans -1 when left out */
+void mm_blit_resize(MMINTEGER src, MMINTEGER dst, MMINTEGER sx,
+                    MMINTEGER sy, MMINTEGER sw, MMINTEGER sh, MMINTEGER dx,
+                    MMINTEGER dy, MMINTEGER dw, MMINTEGER dh,
+                    MMINTEGER trans);
 
 /* INKEY$ - the key that has been pressed, or "" if none has.  Does not
  * wait, and leaves the terminal as it found it, so INPUT still works
@@ -917,6 +973,16 @@ MMINTEGER mm_rand32(void);          /* the hardware RNG; 0 if unavailable */
  * there" and the specific form's "the key is eaten" both true. */
 MMINTEGER mm_key_peek(void);
 void mm_key_drop(void);
+/* ON KEY k: armed with k, or 0 for off; and whether k has come since the
+ * last asking.  k is taken where the console is read, as MMBasic's ISR
+ * takes it, and a k typed before arming is an ordinary key (641d043). */
+void mm_key_select(MMINTEGER k);
+MMINTEGER mm_key_hit(void);
+/* OPTION PRINTSCREEN: OFF (0), ON (1), FORMAT BMP (2), FORMAT PNG (3);
+ * and its part of the statement poll, which takes a Print Screen from
+ * the console and saves the screen (mmb_runtime.c says how). */
+void mm_prtscr(MMINTEGER op);
+void mm_prtscr_poll(void);
 /*
  * The next few take int, not MMINTEGER, and that is not a style
  * choice.  Under bcrun every entry point here is reached through a
@@ -998,15 +1064,15 @@ char *mm_errmsg(void);              /* MM.ERRMSG$                      */
 /* MM.VER and MM.INFO(VERSION): the PicoMite version the translator
  * follows, as the firmware's fun_version encodes its VERSION string -
  * major, then two digits each of minor, patch and pre-release, a
- * release candidate's being 50 + n and a release's 99 - so "7.00.00RC5"
- * is 7.000055 and the release will be 7.000099.  PicoMite programs test it: Exile and
+ * release candidate's being 50 + n and a release's 99 (4e078e5) - so
+ * "7.00.00RC9" is 7.000059 and the release will be 7.000099.  PicoMite programs test it: Exile and
  * Picanoid stop with "firmware too old for this game" below 6.03.02b11.
  * It was the Fuzix release (0.30), which read as a very old PicoMite;
  * the release is in the boot banner (decided 24 Oct 2026).  Move it
  * when mmb2c follows a newer firmware. */
-#define MM_VERSION 7.000055
+#define MM_VERSION 8.000003
 MMFLOAT mm_ver(void);               /* MM.VER                          */
-char *mm_device(void);              /* MM.DEVICE$ - "Fuzix"            */
+char *mm_device(void);              /* MM.DEVICE$ - "Fuzix", PicoMitePC */
 char *mm_cmdline(void);             /* MM.CMDLINE$                     */
 void mm_argv_bind(int argc, char **argv);
 
@@ -1015,7 +1081,7 @@ void mm_argv_bind(int argc, char **argv);
  * here; these are the ones a program running on a PC3 can use, and the
  * ones the Game*Mite corpus actually asks for.
  *
- * MM.DEVICE$ is the FIRMWARE ("Fuzix") and MM.INFO(PLATFORM) is the
+ * MM.DEVICE$ is the FIRMWARE ("Fuzix", "PicoMitePC" on a PC) and MM.INFO(PLATFORM) is the
  * BOARD ("PC3"), which is MMBasic's own division of the two.
  */
 int   mm_board_no(void);            /* 2 or 3, for PLATFORM            */
@@ -1035,6 +1101,7 @@ MMINTEGER mm_freespace(void);               /* MM.INFO(FREE SPACE); 0 unknown */
 MMINTEGER mm_pinno(const char *name);       /* "GP8" -> 8              */
 MMINTEGER mm_fontwidth(void);       /* MM.FONTWIDTH,  cell x scale     */
 MMINTEGER mm_fontheight(void);      /* MM.FONTHEIGHT, cell x scale     */
+MMINTEGER mm_font_no(void);         /* MM.INFO(FONT), the font's number */
 MMINTEGER mm_hpos(void);            /* MM.HPOS - the pixel cursor      */
 MMINTEGER mm_vpos(void);            /* MM.VPOS                         */
 
@@ -1060,6 +1127,50 @@ MMINTEGER *mm_isink(void);
 
 void mm_end  (void);                /* the END statement               */
 MMFLOAT mm_timer(void);             /* ms since TIMER=, with fraction  */
+
+/* ---- THREAD (MMBasic V8's threads; mmb_thread.c) ------------------
+ * THREAD START n ..., sub, args is mm_thr_new, an mm_thr_arg* for each
+ * argument by value, then mm_thr_go with the entry the translator
+ * writes for the SUB, which takes them back with mm_thr_get*.
+ * mm_thr_block is every wait (mmb_thread.h slices it); the kinds: */
+#define MM_THR_MAX     16
+#define MM_THR_SLEEP   0
+#define MM_THR_LOCK    1
+#define MM_THR_THREAD  2
+#define MM_THR_FLAG    3
+#define MM_THR_IO      4        /* the runtime's own: input, no interrupts */
+void      mm_thr_bind(void *p, MMINTEGER n);
+void      mm_thr_flagword(MMINTEGER *p);
+void      mm_thr_idword(int *p);
+void      mm_thr_wake(MMINTEGER n);
+void      mm_thr_inint(MMINTEGER on);
+void      mm_thr_new(MMINTEGER n, MMINTEGER kb, MMINTEGER prio);
+void      mm_thr_argi(MMINTEGER v);
+void      mm_thr_argf(MMFLOAT v);
+void      mm_thr_args(const char *s);
+void      mm_thr_go(void (*entry)(void));
+MMINTEGER mm_thr_geti(MMINTEGER k);
+MMFLOAT   mm_thr_getf(MMINTEGER k);
+char     *mm_thr_gets(MMINTEGER k);
+void      mm_thr_poll(void);
+void      mm_thr_yield(void);
+void      mm_thr_exit(void);
+void      mm_thr_stop(MMINTEGER n);
+void      mm_thr_pause(MMINTEGER n);
+void      mm_thr_resume(MMINTEGER n);
+void      mm_thr_slice(MMINTEGER ms);
+void      mm_thr_priority(MMINTEGER n, MMINTEGER p);
+void      mm_thr_size(MMINTEGER kb, MMINTEGER locals, MMINTEGER nest);
+void      mm_thr_unlock(MMINTEGER k);
+void      mm_thr_lock_timeout(MMINTEGER k);
+void      mm_thr_hold(void);
+void      mm_thr_release(void);
+MMINTEGER mm_thr_block(MMINTEGER kind, MMINTEGER arg, MMINTEGER us);
+void      mm_thr_solo(void);
+MMINTEGER mm_thr_id(void);
+MMINTEGER mm_thr_state(MMINTEGER n);
+MMINTEGER mm_thr_lockowner(MMINTEGER k);
+void      mm_thr_list(void);
 
 #ifdef __cplusplus
 }

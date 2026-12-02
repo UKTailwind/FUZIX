@@ -384,6 +384,18 @@ static int cmpbnd(const void *a, const void *b)
     return strcmp(x->body, y->body);
 }
 
+/* The RESTORE expr table's order: DATA index, then name - the Python's
+   sorted(data_at.items(), key=(index, name)). */
+static int rtab_cmp(const void *a, const void *b)
+{
+    const struct label *x = *(const struct label *const *)a;
+    const struct label *y = *(const struct label *const *)b;
+
+    if (x->data_at != y->data_at)
+        return x->data_at < y->data_at ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
 void conv_write(FILE *f)
 {
     int k, n;
@@ -402,6 +414,9 @@ void conv_write(FILE *f)
     for (k = 0; k < cv.nwarnings; k++)
         fprintf(f, " * warning: %s\n", cv.warnings[k]);
     fprintf(f, " */\n\n");
+    if (cv.uses_threads)
+        /* ahead of every header: mmb_int.h's poll takes the turns */
+        fprintf(f, "#define MM_THREADS 1\n");
     fprintf(f, "#include \"mmb_runtime.h\"\n");
     /* The geometry primitives are static functions in headers, so they
        land in the program rather than in bcrun - one header per
@@ -550,6 +565,10 @@ void conv_write(FILE *f)
         cv.uses_wait = 1;
     if (cv.uses_wait)
         fprintf(f, "#include \"mmb_wait.h\"\n");
+    /* After mmb_wait.h, mmb_int.h, mmb_data.h and mmb_misc.h, which it
+       finds by their include guards. */
+    if (cv.uses_threads)
+        fprintf(f, "#include \"mmb_thread.h\"\n");
     /* AFTER mmb_wait.h, and that ordering is load-bearing: TEMPR uses
        the serviced wait when the program has one, which it detects by
        that header's guard. */
@@ -705,11 +724,29 @@ void conv_write(FILE *f)
             fprintf(f, "};\n");
         }
     }
-    if (cv.uses_fbt) {
-        fprintf(f, "\n/* FRAMEBUFFER LAYER's transparent colour: the merge\n");
-        fprintf(f, " * default when MERGE names none (transparentlow/high\n");
-        fprintf(f, " * in the firmware) */\n");
-        fprintf(f, "static int __mm_fbt = 0;\n");
+    if (cv.uses_restore_expr) {
+        /* every label and line number, and the DATA index RESTORE takes
+           it to: mm_restore_name/_line look a run-time key up here
+           (PicoMite #103).  In index order, then by name, as the Python
+           sorts its data_at. */
+        struct label **keys = palloc(sizeof(struct label *)
+                                     * (size_t)(cv.nlabels + 1));
+        int nk = 0, j;
+
+        for (k = 0; k < cv.nlabels; k++)
+            if (cv.labels[k].has_data_at)
+                keys[nk++] = &cv.labels[k];
+        qsort(keys, (size_t)nk, sizeof(keys[0]), rtab_cmp);
+        fprintf(f, "\n/* ---- RESTORE expr: labels and the DATA index of each"
+                " ---- */\n");
+        fprintf(f, "static const char *const __mmb_rtab_k[] = {\n");
+        for (j = 0; j < nk; j++)
+            fprintf(f, "    \"%s\",\n", keys[j]->name);
+        fprintf(f, "    0\n};\n");
+        fprintf(f, "static const int __mmb_rtab_at[] = {\n");
+        for (j = 0; j < nk; j++)
+            fprintf(f, "    %d,\n", keys[j]->data_at);
+        fprintf(f, "    0\n};\n");
     }
     if (cv.uses_onerror) {
         fprintf(f, "\n/* ---- ON ERROR state, read by the guards below ---- *\n");
@@ -809,7 +846,9 @@ void conv_write(FILE *f)
                    "    if (c == 'N') return 0;\n"
                    "    if (c == 'F') return 1;\n"
                    "    if (c == 'L') return 2;\n"
-                   "    mm_error(\"expected N, F or L\");\n"
+                   "    if (c == '2') return 3;\n"
+                   "    if (c == 'T') return 4;\n"
+                   "    mm_error(\"expected N, F, L, 2 or T\");\n"
                    "    return 0;\n"
                    "}\n");
     fprintf(f, "\n/* ---- forward declarations ---- */\n");
@@ -820,6 +859,8 @@ void conv_write(FILE *f)
         fprintf(f, "%s;\n", signature(routine_get(names[k])));
     for (k = 0; k < cv.ncalld; k++)
         fprintf(f, "%s;\n", calld_head(&cv.calld[k]));
+    for (k = 0; k < cv.nthr_entries; k++)
+        fprintf(f, "static void %s(void);\n", cv.thr_entries[k].name);
     if (cv.uses_clear) {
         fprintf(f, "\nstatic void __mmb_clear(void)\n{\n");
         names = global_names_sorted(&n);
@@ -905,6 +946,12 @@ void conv_write(FILE *f)
             fprintf(f, "}\n");
         }
     }
+    if (cv.nthr_entries) {
+        fprintf(f, "\n/* ---- THREAD START: each one's entry ---- */\n");
+        for (k = 0; k < cv.nthr_entries; k++)
+            fprintf(f, "\nstatic void %s(void)\n{\n    %s;\n}\n",
+                    cv.thr_entries[k].name, cv.thr_entries[k].call);
+    }
     fprintf(f, "\n/* ---- main program ---- */\n");
     /* MAIN TAKES NO ARGUMENTS IN THE FCC BUILD.
      *
@@ -952,6 +999,8 @@ void conv_write(FILE *f)
                     data_has_kind(0) ? "__mmb_data_i" : "0",
                     data_has_s() ? "__mmb_data_s" : "0", cv.ndata);
     }
+    if (cv.uses_threads)
+        fprintf(f, "    mmth_init();\n");
     for (k = 0; k < cv.out_main.n; k++)
         fprintf(f, "%s\n", cv.out_main.lines[k]);
     /* running off the end is an END too, and runs SUB MM.END (8a9e3b6);
