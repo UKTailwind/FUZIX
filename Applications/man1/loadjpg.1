@@ -14,6 +14,12 @@ decodes a JPEG and draws it with its top left corner at
 and
 .I yimage
 start the picture at an offset within the image.
+.PP
+Baseline files decode a block at a time, in memory that does not grow
+with the picture.  Progressive files are read whole first, into a store
+of 3 bytes a pixel (4:2:0; 6 for 4:4:4) taken from PSRAM: 1920x1080
+fits, and a file whose store does not is refused with
+"not enough memory for this progressive JPEG".
 .SH ARGUMENTS
 .TP
 .I scale
