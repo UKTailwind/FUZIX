@@ -3483,6 +3483,14 @@ LONGSTRING, `WEB TRANSMIT CODE conn, n` sends a bare status,
 spaces, idle connections are reaped, and the interrupt fires between
 statements of whatever the main program is doing.
 
+**A send to a slow client is not cut off.** `SEND` and the `TRANSMIT`s
+wait as long as the client keeps taking data. They give up only after
+5 s in which nothing has been taken, as a PicoMite now does, or at
+once if the client has gone. When they do, `WEB TCP SEND` stops the
+program with "LWIP send data timeout" (an error `ON ERROR` can catch).
+The `TRANSMIT`s end the transfer and close the connection; `TRANSMIT
+FILE` raises the same error if not even its header could go.
+
 ### Serving a page with live values: `WEB TRANSMIT PAGE`
 
     WEB TRANSMIT PAGE a%, "index.html"
@@ -4132,8 +4140,10 @@ own comments and you replace one line:
 
 Three fields: the SSID, the key, and the authentication type — `0`
 open, `1` WPA-TKIP, `2` WPA2-AES, `3` WPA2 mixed. **`2` is what almost
-every home network wants.** If the SSID or the password contains a
-space you cannot use this file; use the command form below instead.
+every home network wants.** The type is that one digit: a word such as
+`wpa2` is refused, rather than quietly taken as `0`. If the SSID or the
+password contains a space you cannot use this file; use the command
+form below instead.
 
 The file holds a password in plain text. It ships mode 600 and `wifi`
 complains if it finds otherwise, but anyone who can read the card can
@@ -4237,6 +4247,10 @@ refused rather than made. To go back:
 
     # tlsca -n
     TLS: certificates are NOT checked
+
+Either one affects only the connections made after it. One already
+open, a download running in another program for instance, carries on
+as it started.
 
 **Which authorities you need is not guessable.** The bundle carries
 ten roots covering Let's Encrypt, Google, DigiCert, Amazon, SSL.com
