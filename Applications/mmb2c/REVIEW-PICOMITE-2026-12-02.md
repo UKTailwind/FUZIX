@@ -75,6 +75,19 @@ an error path (r) · ee2a448 WEB PING and Ctrl-C: ours runs ping(8) (r).
 - **The loader and its apps:** f2365ea (Heretic, Hexen), c899e86 (curl.app), df46673.
 - **Documentation, release notes, tests and merges:** the rest.
 
+## Since the review: `f2365ea..64e5157` (V8.00.00b6, 2026-12-02 evening)
+
+Eighteen commits, checked against FUZIX `pc3` at `fbb4b2dd4`. Language-visible list confirmed by the PicoMite session.
+
+| # | PicoMite | What changed | Ours | Change, size |
+|---|---|---|---|---|
+| 19 R | ed562ff, 12e0687 | MM.INFO(STACK FREE): the bytes of stack left before "Stack overflow" (SP less the floor: the heap's end for the main program, a thread's own stack above its guard). MM.INFO(THREAD FREE): the largest block free for a thread's stack and record (with 69cc997, the larger of the SRAM's and the PSRAM's). MM.VER 8.000006. | **THREAD FREE is translated WRONG, silently:** M/mmb2c.py:5839 and mmbc_builtin.c:1650 take any THREAD that is not THREAD LOCK as MM.INFO(THREAD n), so FREE becomes a float variable and the answer is thread 0's state (with OPTION EXPLICIT, "FREE is not declared" when the line runs). STACK FREE is refused by name, as MM.INFO(STACK) always was. MM_VERSION is 8.000005 (mmb_runtime.h:1064). | Both names in mmb2c.py and mmbc, with FUZIX meanings: a thread's C or VM stack (mmb_thread.c: malloc natively, the VM heap under bcrun) and the process's for the main program; THREAD FREE the most a THREAD START could get. Then MM_VERSION 8.000006. **S-M** |
+
+**N/A:** 6e35583 (CHAIN's threads: CHAIN is not translated), 69cc997 (RAM FILE LOAD: RAM slots are not translated;
+threads' PSRAM fallback: ours come from malloc or the VM heap), 7d8f707 #168 (one TLS record a write and the TLS
+poll: the kernel has both, #47 and #52 - net_cyw43.c's write and connect), 8c63b9d (a comment), the apps (Heretic,
+Hexen, their saves) and the documentation.
+
 ## Still open from earlier reviews
 
 | From | Item | Size |
