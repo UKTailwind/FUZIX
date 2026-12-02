@@ -12279,8 +12279,8 @@ class Conv(object):
             self.emit('mmg_web_ping(%s, %s);' % (addr, cnt))
             return
         if self.accept_kw('CONNECT'):
-            # No arguments: the WebMite's link gate - error "WIFI not
-            # connected" when the radio has no address.  With ssid$,
+            # No arguments: rejoin unless joined (#163), from
+            # /etc/wifi.conf - mmg_web_connect_chk.  With ssid$,
             # pass$: wifi(8) joins and waits, NOT persisted -
             # /etc/wifi.conf stays the owner of the boot-time join
             # (PLAN-web.md 12.2).

@@ -578,12 +578,16 @@ MMG_FN void mmg_web_ping(const char *addr, MMINTEGER count)
 }
 
 /*
- *	WEB CONNECT, no arguments: the WebMite's own gate at the top of
- *	cmd_web - link up or error "WIFI not connected" (WiFi.c:583).
- *	net_status.link is byte 2; 3 = associated with an address.  On
- *	the hosted gates /dev/sys is absent or the ioctl no-ops to a
- *	zeroed struct, so the answer there is the raise - right for a
- *	machine with no radio.
+ *	WEB CONNECT, no arguments: rejoin unless joined, as the WebMite
+ *	does since #163 (PicoMite 3654b6e: it rejoins unless the link is
+ *	up with an address; it had rejoined only after a failed join, so
+ *	a link that had simply gone down stayed down).  The WebMite
+ *	rejoins the network its options saved; here that is the one in
+ *	/etc/wifi.conf, through "wifi -f", which joins, waits for DHCP and
+ *	exits non-zero if it cannot.  net_status.link is byte 2; 3 =
+ *	associated with an address.  On a PC /dev/sys is absent, so the
+ *	answer there is "WIFI not connected" - right for a machine with
+ *	no radio.
  *
  *	WEB CONNECT ssid$, pass$ spawns wifi(8) instead (translator-
  *	built argv): it joins, waits for DHCP, and exits non-zero on
@@ -591,7 +595,7 @@ MMG_FN void mmg_web_ping(const char *addr, MMINTEGER count)
  *	owner of the boot-time join, the divergence PLAN-web.md 12.2
  *	documents.
  */
-MMG_FN void mmg_web_connect_chk(void)
+MMG_FN int mmg_web_link(void)
 {
 	unsigned char st[48];
 	int sys;
@@ -599,10 +603,27 @@ MMG_FN void mmg_web_connect_chk(void)
 	memset(st, 0, sizeof(st));
 	sys = mmn_open_rw("/dev/sys");
 	if (sys < 0)
-		MM_RAISE("WIFI not connected");
-	mmn_ioctl(sys, MMN_NETIOC_STATUS, st);
+		return -1;
+	if (mmn_ioctl(sys, MMN_NETIOC_STATUS, st) < 0)
+		st[2] = 0xFF;
 	mmn_close(sys);
-	if (st[2] != 3)
+	return st[2] == 0xFF ? -1 : st[2];
+}
+
+MMG_FN void mmg_web_connect_chk(void)
+{
+	int link = mmg_web_link();
+
+	if (link == 3)
+		return;
+	if (link < 0)
+		MM_RAISE("WIFI not connected");
+	mm_run_begin();
+	mm_run_arg("\004" "wifi");
+	mm_run_arg("\002" "-f");
+	if (mm_run_exec() < 0)
+		return;
+	if (mmg_web_link() != 3)
 		MM_RAISE("WIFI not connected");
 }
 

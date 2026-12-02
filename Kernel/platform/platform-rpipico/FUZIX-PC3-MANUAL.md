@@ -2876,7 +2876,7 @@ the sub-keyword decides the type, not the `$`.
 |---|---|
 | `DEVICE` | `"Fuzix"`, or `"PicoMitePC"` on a PC |
 | `PLATFORM` | `"PC3"` or `"PC2"`; `"RP2350PC"` on an Olimex RP2350pc; `"PC3"` on a PC |
-| `VERSION` | as `MM.VER`: the PicoMite version the translator follows, 8.000003 for V8.00.00b3 (the Fuzix release is in the boot banner) |
+| `VERSION` | as `MM.VER`: the PicoMite version the translator follows, 8.000005 for V8.00.00b5 (the Fuzix release is in the boot banner) |
 | `PATH` | the directory the running program was started from, ending in `/` |
 | `CURRENT` | the program's own file name |
 | `DRIVE` | always `"A:"` — see below |
@@ -3391,9 +3391,12 @@ The `OPTION TCP SERVER PORT 80` and `OPTION UDP SERVER PORT n`
 spellings are accepted as aliases, so a WebMite listing runs
 unedited.
 
-`WEB CONNECT` with no arguments checks the link and raises
-`WIFI not connected` if the radio has no address — the same gate the
-WebMite applies. With arguments — `WEB CONNECT ssid$, pass$` — it
+`WEB CONNECT` with no arguments does nothing if the radio has an
+address. Otherwise it rejoins the network in `/etc/wifi.conf`, as
+`wifi -f` does, and raises `WIFI not connected` if that fails; a
+program can call it to get a dropped link back, as on the WebMite
+(which rejoins the network its options saved). With arguments —
+`WEB CONNECT ssid$, pass$` — it
 joins that network for this run, without saving anything;
 `/etc/wifi.conf` remains the owner of the boot-time answer.
 

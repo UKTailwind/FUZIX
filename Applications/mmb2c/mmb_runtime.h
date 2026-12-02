@@ -1061,7 +1061,7 @@ char *mm_errmsg(void);              /* MM.ERRMSG$                      */
  * It was the Fuzix release (0.30), which read as a very old PicoMite;
  * the release is in the boot banner (decided 24 Oct 2026).  Move it
  * when mmb2c follows a newer firmware. */
-#define MM_VERSION 8.000003
+#define MM_VERSION 8.000005
 MMFLOAT mm_ver(void);               /* MM.VER                          */
 char *mm_device(void);              /* MM.DEVICE$ - "Fuzix", PicoMitePC */
 char *mm_cmdline(void);             /* MM.CMDLINE$                     */

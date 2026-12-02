@@ -21,10 +21,12 @@
  *	MMtcpserver.c:
  *
  *	- Slots are 1..8 at the surface, MM.INFO(MAX CONNECTIONS) is 8.
- *	- A received request REPLACES the slot's buffer (the reference
- *	  frees and reallocs per lwIP segment, so a two-segment POST
- *	  kept only the tail; the kernel's coalescing here can only make
- *	  that better, never worse).
+ *	- What arrives while the program has not yet read the slot is
+ *	  ADDED to it, up to MMW_REQMAX; what does not fit waits in the
+ *	  socket until the read.  The reference kept only the last piece
+ *	  of a request that came in more than one (a form's POST) until
+ *	  PicoMite ee2a448, which appends to TCP_RECV_MAX, 2048, as here.
+ *	  Once read, the next arrival starts the buffer afresh.
  *	- NULLS IN A REQUEST BECOME SPACES (MMtcpserver.c:212-214) - the
  *	  server side's mangling, observable and therefore kept.
  *	- READ with nothing pending ZEROES the array and returns; a
@@ -110,7 +112,7 @@ MMG_FN void mmg_webs_slotclose(int i)
  *	waits.  Never sleeps - every fd is O_NDELAY. */
 MMG_FN void mmg_webs_poll(void)
 {
-	int i, fd, n;
+	int i, fd, n, old;
 
 	if (mm_webs_lfd < 0)
 		return;
@@ -123,7 +125,12 @@ MMG_FN void mmg_webs_poll(void)
 		}
 		if (mm_webs_req[i] == 0)
 			mm_webs_req[i] = (char *)mm_lheap(MMW_REQMAX);
-		n = mmn_read(mm_webs_fd[i], mm_webs_req[i], MMW_REQMAX);
+		/* unread: add to it; full: leave the rest in the socket */
+		old = mm_webs_trig[i] ? mm_webs_len[i] : 0;
+		if (old >= MMW_REQMAX)
+			continue;
+		n = mmn_read(mm_webs_fd[i], mm_webs_req[i] + old,
+			     MMW_REQMAX - old);
 		if (n == 0) {		/* FIN - close, as the reference
 					   closes on a NULL pbuf */
 			mmg_webs_slotclose(i);
@@ -133,10 +140,10 @@ MMG_FN void mmg_webs_poll(void)
 			int j;
 
 			/* nulls to spaces - MMtcpserver.c:212-214 */
-			for (j = 0; j < n; j++)
+			for (j = old; j < old + n; j++)
 				if (mm_webs_req[i][j] == 0)
 					mm_webs_req[i][j] = ' ';
-			mm_webs_len[i] = (short)n;
+			mm_webs_len[i] = (short)(old + n);
 			mm_webs_trig[i] = 1;
 			mm_webs_seen[i] = MMN_US();
 			mm_webs_rx = 1;
