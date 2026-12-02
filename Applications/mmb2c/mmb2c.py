@@ -12847,7 +12847,13 @@ class Conv(object):
             return True
         if up == 'PLAY':
             if self.is_kw('MODSAMPLE', 1):
-                self.fw_stmt(2)
+                # PLAY MODSAMPLE s, ch [, vol] [, rate] [, pan] [, LOOP],
+                # PLAY MODSAMPLE CHANGE ch [, vol] [, rate] [, pan] and
+                # PLAY MODSAMPLE STOP [ch] (V8.00.00b2, Audio.c): CHANGE
+                # and STOP are part of the name, and LOOP is itself, not a
+                # variable
+                self.fw_stmt(3 if self.is_kw('CHANGE', 2)
+                             or self.is_kw('STOP', 2) else 2, ('LOOP',), 2)
                 return True
             if self.is_kw('EFFECT', 1):
                 # PLAY EFFECT f$ [, interrupt]: over a MODFILE.  The

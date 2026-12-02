@@ -7949,8 +7949,8 @@ static int top_comma(void)
 }
 
 /* One argument of a firmware statement: what goes in its text, \001 for
-   a value the program works out as it runs.  words: single letters that
-   stand for themselves here. */
+   a value the program works out as it runs.  words: the words, each with
+   a blank after it, that stand for themselves here. */
 static const char *fw_arg(const char *words, int floats)
 {
     struct tok *t = peek(0);
@@ -7960,8 +7960,7 @@ static const char *fw_arg(const char *words, int floats)
 
     if (t->kind == T_ID && fw_sep(1)
         && (strcmp(t->up, "FRAMEBUFFER") == 0
-            || (t->up[0] != 0 && t->up[1] == 0
-                && strchr(words, t->up[0]) != NULL))) {
+            || strstr(words, sfmt(" %s ", t->up)) != NULL)) {
         cv.i++;
         return t->up;
     }
@@ -7987,8 +7986,8 @@ static const char *fw_arg(const char *words, int floats)
 
 /* A statement run by the firmware: its first nwords tokens are its name,
    each expression after them is compiled, and the values go into its text
-   as it runs (mm_fw).  From the first'th argument a letter in words stands
-   for itself: PAGE COPY's I, not a variable I.  A number is an integer,
+   as it runs (mm_fw).  From the first'th argument a word in words (" I B ")
+   stands for itself: PAGE COPY's I, not a variable I.  A number is an integer,
    which is what the firmware's getint makes of it, unless floats says it
    may not be. */
 static void fw_stmt(int nwords, const char *words, int first, int floats)
@@ -8038,7 +8037,7 @@ static int cmm2_stmt(const char *up)
             first = 2;
         else if (t != NULL && strcmp(t->up, "DISPLAY") == 0)
             first = 1;
-        fw_stmt(2, "IBDT", first, 0);
+        fw_stmt(2, " I B D T ", first, 0);
         return 1;
     }
     if (strcmp(up, "IMAGE") == 0) {
@@ -8074,7 +8073,12 @@ static int cmm2_stmt(const char *up)
     }
     if (strcmp(up, "PLAY") == 0) {
         if (is_kw("MODSAMPLE", 1)) {
-            fw_stmt(2, "", 0, 0);
+            /* PLAY MODSAMPLE s, ch [, vol] [, rate] [, pan] [, LOOP],
+               PLAY MODSAMPLE CHANGE ch [, vol] [, rate] [, pan] and PLAY
+               MODSAMPLE STOP [ch] (V8.00.00b2, Audio.c): CHANGE and STOP
+               are part of the name, and LOOP is itself, not a variable */
+            fw_stmt(is_kw("CHANGE", 2) || is_kw("STOP", 2) ? 3 : 2,
+                    " LOOP ", 2, 0);
             return 1;
         }
         if (is_kw("EFFECT", 1)) {
