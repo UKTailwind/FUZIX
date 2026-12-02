@@ -73,6 +73,10 @@ SRC_C += regsub.c remount.c remove.c rewind.c rewinddir.c rindex.c rootmntent.c
 SRC_C += seekdir.c sendto.c  setbuffer.c setenv.c
 SRC_C += setlocale.c setvbuf.c settimeofday.c sgetl.c sigdisp.c
 SRC_C += sleep.c socket.c sprintf.c
+# The socket calls every other CPU's library has: without them no
+# program on this machine could call shutdown(), getpeername() or
+# getsockname() at all.
+SRC_C += shutdown.c getpeername.c getsockname.c
 SRC_C += sputl.c stat.c statvfs.c stdio0.c stime.c
 # strcasecmp and friends stay ours: newlib's want _ctype_, strdup wants
 # _impure_ptr and _malloc_r, and dragging newlib's reentrancy machinery
