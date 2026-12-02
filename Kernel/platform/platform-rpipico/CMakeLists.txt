@@ -296,14 +296,17 @@ target_link_libraries(fuzix
 # pinned TinyUSB changes under the hunk, patch refuses and the build
 # stops HERE rather than compile the wrong driver.
 # PICO_TINYUSB_PATH was set to the submodule above, before pico_sdk_init().
-# Three files of the driver are patched (proven on the PC3 MicroPython
+# Four files of the driver are patched (proven on the PC3 MicroPython
 # port, which runs the same TinyUSB 0.21 and shares the hub and devices,
 # and on PicoMite's tinyusb-patches, which are against TinyUSB master):
 #   hcd_rp2040.c  - clear the EPX buffer when an RX timeout fails a transfer;
 #                   a 24-entry endpoint pool, and a full pool or full set of
 #                   interrupt slots refused instead of asserted; a freed
 #                   entry's interrupt_num cleared, so it cannot steal another
-#                   device's completions (PicoMite f157f93, bb53afa)
+#                   device's completions (PicoMite f157f93, bb53afa); an
+#                   RX timeout stops EPX only when EPX has a transaction on
+#                   the wire, and a new SETUP closes a stale EP0 grace
+#                   window (PicoMite 83ca493)
 #   rp2040_usb.c  - single-buffer host CONTROL transfers (long HID report
 #                   descriptors panicked "buf_ctrl already available"); a
 #                   stale arming cleared and recorded instead of panicking;
@@ -312,8 +315,14 @@ target_link_libraries(fuzix
 #   usbh.c        - 100 ms reset recovery before the first SETUP (devices
 #                   behind the hub are not ready at the spec-minimum 10 ms
 #                   and a failed enumeration is never retried)
+#   hub.c         - after a hub or port over-current, power the ports again
+#                   once it is over; a port the hub disabled for an error,
+#                   with its device still there, enumerated again (stock
+#                   cleared both changes and left the ports dead; PicoMite
+#                   83ca493).  Its code goes to flash: hub_pc3.c.o in
+#                   linker_overrides/default_text_excludes.incl
 get_target_property(PC3_HOST_SRCS tinyusb_host_base INTERFACE_SOURCES)
-foreach(PC3_REL IN ITEMS portable/raspberrypi/rp2040/hcd_rp2040 portable/raspberrypi/rp2040/rp2040_usb host/usbh)
+foreach(PC3_REL IN ITEMS portable/raspberrypi/rp2040/hcd_rp2040 portable/raspberrypi/rp2040/rp2040_usb host/usbh host/hub)
 	get_filename_component(PC3_F ${PC3_REL} NAME)
 	set(PC3_SRC ${PICO_TINYUSB_PATH}/src/${PC3_REL}.c)
 	set(PC3_OUT ${CMAKE_BINARY_DIR}/${PC3_F}_pc3.c)
@@ -358,6 +367,8 @@ set_source_files_properties(${CMAKE_BINARY_DIR}/hcd_rp2040_pc3.c PROPERTIES
 set_source_files_properties(${CMAKE_BINARY_DIR}/rp2040_usb_pc3.c PROPERTIES
 	COMPILE_FLAGS "-Wno-conversion -Wno-stringop-overflow -Wno-array-bounds")
 set_source_files_properties(${CMAKE_BINARY_DIR}/usbh_pc3.c PROPERTIES
+	COMPILE_FLAGS "-Wno-conversion")
+set_source_files_properties(${CMAKE_BINARY_DIR}/hub_pc3.c PROPERTIES
 	COMPILE_FLAGS "-Wno-conversion")
 
 # The poll flavour of the arch layer: no async_context worker threads

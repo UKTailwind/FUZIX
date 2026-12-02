@@ -215,8 +215,11 @@
  * Attach-time enumeration and 50/s report dispatch are human-speed; a
  * cache miss cannot hurt.  Do NOT add the rest of tinyusb wholesale:
  * with PICO_RP2040_USB_FAST_IRQ at its default 0 the ISR itself is
- * plain .text and a blanket pattern would drag it to flash. ---- */
-*hub.c.o(.text*)
+ * plain .text and a blanket pattern would drag it to flash.
+ * The hub is built from usb/hub.patch's copy (CMakeLists.txt), hence
+ * hub_pc3: a pattern for hub.c alone would match nothing and the driver
+ * would land back in RAM. ---- */
+*hub_pc3.c.o(.text*)
 *hid_host.c.o(.text*)
 
 /* ---- the PSRAM arena, for the same reason as the swapper above it,
