@@ -8,14 +8,18 @@ Two sources, neither of them hand-maintained:
     BUILTINS table, via the same reader fcc/coverage.py uses, so what
     the editor calls translatable is what the translator actually does.
 
-Regenerate after either changes:
+Regenerate after either changes, and check with kwcheck.sh:
     python3 genkw.py > .../mmbedit/keywords.c
+
+The names are the PicoMite firmware's that the translator follows (V8,
+the live tree), not 6.03's: they were 6.03's until 2026-12-03, so
+THREAD, SQL, ZModem and the rest of V7 and V8 went uncoloured.
 """
 import re
 import os
 import sys
 
-MMB = "/mnt/d/Dropbox/PicoMite/PicoMiteV6.03.00/AllCommands.h"
+MMB = "/mnt/d/Dropbox/PicoMite/PicoMite/AllCommands.h"
 MMB2C = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      os.pardir, "mmb2c", "mmb2c.py")
 
@@ -46,9 +50,15 @@ def names(lines):
         # reach the editor: EditCompStr indexes name[1] on the "."/"_"
         # alias path, which reads past the end of a one-byte string, and
         # an empty name matches any character that is not a name char.
-        if m and m.group(1):
+        if m and m.group(1) and m.group(1) not in INTERNAL:
             out.append(m.group(1))
     return out
+
+
+# Token names that no program types: V8 folded EOF( LOC( and LOF( into
+# one function token, "EofLocLof(", which tokenise() reaches from the
+# three real names (they are in hidden_functions below, as in Editor.c).
+INTERNAL = {"EofLocLof("}
 
 
 cmds = names(region("#ifdef INCLUDE_COMMAND_TABLE",
@@ -170,10 +180,12 @@ print("""const int MMEND = (int)(sizeof(overlaid_functions) /
 """)
 
 print("""/* Rewritten to other tokens during tokenise() as well, but ordinary
- * functions rather than the MM.xxx set. */""")
+ * functions rather than the MM.xxx set.  Editor.c's hiddenfunctions[]:
+ * EOF( LOC( LOF( since V8 folded them into one token, and RAY( into
+ * SPRITE('s (the PC3's HDMI build has the raycaster). */""")
 emit("hidden_functions",
      ["BIN$(", "OCT$(", "HEX$(", "LCASE$(", "UCASE$(", "LEFT$(", "RIGHT$(",
-      "MIN(", "MAX(", "MM.INFO$("])
+      "MIN(", "MAX(", "MM.INFO$(", "EOF(", "LOC(", "LOF(", "RAY("])
 
 print("""/* The second word of a two-word command.  Only OPTION's are listed:
  * mmb2c reads BASE, EXPLICIT and DEFAULT and skips the rest. */""")

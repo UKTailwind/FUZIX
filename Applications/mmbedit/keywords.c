@@ -48,7 +48,7 @@ const struct mmb_keyword commandtbl[] = {
     { "Line Input", 1 },
     { "Input", 1 },
     { "Let", 1 },
-    { "List", 0 },
+    { "List", 1 },
     { "Load", 1 },
     { "Local", 1 },
     { "Loop", 1 },
@@ -181,6 +181,7 @@ const struct mmb_keyword commandtbl[] = {
     { "Set", 0 },
     { "Byte(", 1 },
     { "Flag(", 1 },
+    { "Update Firmware", 0 },
     { "TILE", 0 },
     { "MODE", 1 },
     { "RESOLUTION", 1 },
@@ -195,7 +196,6 @@ const struct mmb_keyword commandtbl[] = {
     { "WEB", 1 },
     { "Draw3D", 1 },
     { "Draw3D", 1 },
-    { "Update Firmware", 0 },
     { "Gamepad", 0 },
     { "Configure", 0 },
     { "Colour", 1 },
@@ -240,6 +240,11 @@ const struct mmb_keyword commandtbl[] = {
     { "Slew", 0 },
     { "TMC22xx", 0 },
     { "Keyboard", 0 },
+    { "Bluetooth", 0 },
+    { "ZModem", 0 },
+    { "User", 0 },
+    { "SQL", 0 },
+    { "Thread", 1 },
     { NULL, 0 }
 };
 
@@ -291,7 +296,7 @@ const struct mmb_keyword tokentbl[] = {
     { "Mid$(", 1 },
     { "TEMPR(", 1 },
     { "SPI(", 1 },
-    { "base$(", 0 },
+    { "base$(", 1 },
     { "LInput(", 1 },
     { "Pi", 1 },
     { "Pos", 1 },
@@ -324,9 +329,6 @@ const struct mmb_keyword tokentbl[] = {
     { "To", 1 },
     { "Until", 1 },
     { "While", 1 },
-    { "Eof(", 1 },
-    { "Loc(", 1 },
-    { "Lof(", 1 },
     { "Cwd$", 1 },
     { "As", 1 },
     { "Input$(", 1 },
@@ -369,8 +371,9 @@ const struct mmb_keyword tokentbl[] = {
     { "Map(", 1 },
     { "Struct(", 1 },
     { "Frame(", 0 },
-    { "Ray(", 0 },
     { "Tilemap(", 1 },
+    { "User(", 0 },
+    { "SQL(", 0 },
     { NULL, 0 }
 };
 
@@ -400,7 +403,9 @@ const int MMEND = (int)(sizeof(overlaid_functions) /
                         sizeof(overlaid_functions[0])) - 1;
 
 /* Rewritten to other tokens during tokenise() as well, but ordinary
- * functions rather than the MM.xxx set. */
+ * functions rather than the MM.xxx set.  Editor.c's hiddenfunctions[]:
+ * EOF( LOC( LOF( since V8 folded them into one token, and RAY( into
+ * SPRITE('s (the PC3's HDMI build has the raycaster). */
 const struct mmb_keyword hidden_functions[] = {
     { "BIN$(", 1 },
     { "OCT$(", 1 },
@@ -412,6 +417,10 @@ const struct mmb_keyword hidden_functions[] = {
     { "MIN(", 1 },
     { "MAX(", 1 },
     { "MM.INFO$(", 1 },
+    { "EOF(", 1 },
+    { "LOC(", 1 },
+    { "LOF(", 1 },
+    { "RAY(", 0 },
     { NULL, 0 }
 };
 
@@ -446,5 +455,5 @@ const struct mmb_keyword special_keywords[] = {
     { NULL, 0 }
 };
 
-const int CommandTableSize = 227;
-const int TokenTableSize = 128;
+const int CommandTableSize = 232;
+const int TokenTableSize = 126;
