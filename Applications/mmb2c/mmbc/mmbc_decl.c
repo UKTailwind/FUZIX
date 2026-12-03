@@ -1479,8 +1479,14 @@ void do_declare(const char *kw)
                spacing is recorded and where a CONST still carries its
                literal text (the emit pass sees the #define's name) - so
                refused with cv_note, as the constant-bounds refusal
-               below is. */
-            v = expr();
+               below is.
+               Below '=': in DIM a$(3) LENGTH 5 = ("x", ...) the '=' starts
+               the initialiser, which cmd_dim splits off before it
+               evaluates LENGTH.  A whole expr() read "5 = (...)" as a
+               comparison and stopped at its first comma, so every string
+               array with LENGTH and a list was refused - PETSCII Robots
+               no longer built (0.31's board test). */
+            v = e_relation();
             if (cv.mode == M_DECL) {
                 if (!const_int_value(v.code, &n)) {
                     if (ndims > 0)

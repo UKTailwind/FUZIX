@@ -1,6 +1,9 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 unsigned short newmode;
 
@@ -9,27 +12,40 @@ void writes(const char *p)
     write(2, p, strlen(p));
 }
 
+/* With -p the missing parents are made first, walking a copy of the name
+   from left to right.  This was a recursion on one static buffer, which
+   never ended for an absolute name ("/" made "/" again): the stack ran
+   down into newmode and the buffer, and mkdir -p /tmp/x made /tmp/x with
+   a junk mode and a mode-000 directory with a junk name in the current
+   directory.  It also lost the middle level of a/b/c. */
 int make_dir(const char *name, int f)
 {
-    char *line;
     static char iname[512];
+    struct stat st;
+    char *p;
 
-    int l = strlen(name) - 1;
-
-    /* FIXME: Size check ! */
-    strlcpy(iname, name, 512);
-    if (l && iname[l] == '/')
-        iname[l] = 0;
-    if (((line = strrchr(iname, '/')) != NULL) && f) {
-	while ((line > iname) && (*line == '/'))
-	    --line;
-	line[1] = 0;
-	make_dir(iname, 1);
+    if (f) {
+	if (strlcpy(iname, name, sizeof(iname)) >= sizeof(iname)) {
+	    errno = ENAMETOOLONG;
+	    return 1;
+	}
+	p = iname;
+	while (*p == '/')
+	    p++;
+	while ((p = strchr(p, '/')) != NULL) {
+	    *p = 0;
+	    mkdir(iname, newmode | 0300);	/* one that exists is fine */
+	    *p = '/';
+	    while (*p == '/')
+		p++;
+	}
     }
-    if (mkdir(name, newmode) && !f)
-	return (1);
-    else
-	return (0);
+    if (mkdir(name, newmode) == 0)
+	return 0;
+    /* -p: a directory that is already there is not an error */
+    if (f && errno == EEXIST && stat(name, &st) == 0 && S_ISDIR(st.st_mode))
+	return 0;
+    return 1;
 }
 
 

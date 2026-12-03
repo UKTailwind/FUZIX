@@ -408,7 +408,7 @@ extern uint8_t progbase[USERMEM];
  * compares the two.  MM.VER is not the release: it answers the PicoMite
  * version the translator follows (MM_VERSION in mmb_runtime.h).
  */
-#define PC3_RELEASE "0.30"
+#define PC3_RELEASE "0.31"
 
 /*
  * The port's own copyright line.  It goes here rather than in start.c's

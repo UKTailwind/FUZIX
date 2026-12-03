@@ -1,7 +1,7 @@
 ---
 title: "Fuzix for the Pico Computer"
 subtitle: "Unix and BBC BASIC on the Pico Computer 2 and 3"
-date: "Release v0.30 — October 2026"
+date: "Release v0.31 — December 2026"
 geometry: margin=2.2cm
 toc: true
 numbersections: true
@@ -66,6 +66,144 @@ Headline specification as configured here:
   MMBasic translator in front of it — both run on the machine itself
 * MMBasic's own full-screen editor, `mmbedit`, so BASIC is written,
   translated, compiled and run without leaving the machine
+
+## New in v0.31
+
+Flash the new `fuzix.uf2` **and** write the new card image: both have
+changed.
+
+**The translator follows the PicoMite to V8.** `mmbc` has been brought
+up to the PicoMite firmware's V8 betas, and `MM.VER` answers
+8.000005, the PicoMite version it follows; the Fuzix release is the
+boot banner's. New in this release:
+
+* `LIBRARY LOAD`, whole-array assignment `a() = b()`, `#INCLUDE` and
+  `#DEFINE`, `DIM ... AS`, a nested structure assigned whole, and
+  `OPTION PICOMITE` and `OPTION MILLISECONDS`
+* `DRAW3D`, the PicoMite's 3D engine, whole
+* `FRAMEBUFFER WARPH`, `WARPV`, `AFFINE` and `SPAN`, and `BLIT RESIZE`,
+  run by the kernel: 0.9 to 8.9 ms for a MODE 2 screen
+* `MEMORY COPY` and `MEMORY SET`, `PEEK(VAR v, n)`, `BASE$`, `MATH
+  CLAMP`, and `MATH SCALE` and `ADD` between float and integer arrays
+* `RESOLUTION 640`, `RESTORE` with an expression, `TIME$ = n`, and a
+  command's name used as a variable, as in `font = 3`
+* `SAVE PNG`, `SAVE COMPRESSED IMAGE`, `OPTION PRINTSCREEN`, `TILEMAP
+  LOAD`, `SPRITE(B)` and the PicoMite's October sprite fixes, image
+  slots 1 to 8, and `DefineFont` 1 to 16
+* `PLAY MODSAMPLE`'s rate, pan and `LOOP`, and `PLAY MODSAMPLE CHANGE`
+  and `STOP`
+* `MM.INFO(HEAP)`, `(PIN n)`, `(PSRAM SIZE)`, `(FONT)`, `(BBC BUFFER)`,
+  `(FCOLOUR)` and `(BCOLOUR)`; `MM.INFO$(LCDPANEL)`, `(SYSTEM I2C)`,
+  `(SDCARD)` and `(USBDRIVE)`
+
+**Fixes a correct program can see:**
+
+* a `FOR` or `DO` opened and closed inside a single-line `IF` is
+  translated as MMBasic runs it
+* `DIR$` looks in the directory its spec names; `A:/` is the drive's top
+* `PEEK(INTEGER)` of an array no longer stops with "Address not
+  divisible by 8": arrays and structures are laid out as gcc lays them
+  out, an `INTEGER` array 8-aligned
+* `FORMAT$` gives exactly the firmware's digits
+* a `PAUSE` with a `SETTICK` armed wakes when the tick is due
+* `cc1` combined the constants of `x + 35200.0 + 2.0` as bit patterns
+  and compiled it as `x`; it no longer regroups a floating sum (C
+  programs too)
+
+**Pictures.** `SAVE IMAGE` writes the PicoMite's compressed BMPs, a
+MODE 2 screen in 3 to 4K where it took 230K, and adds `.bmp` to a name
+with none; `saveimage -p` writes a PNG. `loadpng` takes 8-bit RGB, grey
+and grey with alpha, crops a large picture and takes the image offsets.
+`loadjpg` decodes progressive JPEGs, the kind most cameras and web sites
+make, holding the picture in PSRAM: 1920 x 1080 loads, 4000 x 3000 is
+refused. V4 and V5 BMPs read their colour masks.
+
+**Sound.** `PLAY VOLUME left, right` keeps the two channels apart in
+the synthesiser, and a `PLAY VOLUME` before the first note counts.
+`PLAY BBC SOUND` and `ENVELOPE` play through the synthesiser BBC BASIC
+uses, and the BBC note queues are 16 deep, BBC BASIC's too.
+
+**The network.** A large TLS download no longer stalls, a TLS write
+larger than one record no longer panics the kernel, `tlsca` no longer
+breaks open connections, and reads and writes of 64K are right.
+`wifi scan` and `WEB SCAN` list the networks in reach. `WEB CONNECT`
+with no arguments rejoins a dropped link. The web server keeps a
+request that arrives in pieces and gives a slow client 5 seconds
+without progress, not 5 seconds in all. `dig`'s answers were two bytes
+off and are right. C programs get `send`, `recv`, `shutdown`,
+`getpeername` and `getsockname`.
+
+**USB.** A low-speed mouse behind the hub no longer stops every USB
+device, a device plugged in later can no longer take the keyboard's
+input, and a hub's ports are powered again after an over-current. Two
+faults that panicked now print one line: "USB: stale buffer arming ...
+cleared" and "USB: no endpoint left ... too many USB devices".
+
+**The kernel.** PSRAM runs at the speed its datasheet gives (94.5 MHz,
+where 126 MHz overran a part rated for 109), and a board without PSRAM
+no longer hangs the boot. The Olimex RP2350pc is recognised. A failed
+system call returns -1 with `errno` set, as Fuzix means it to, and a
+kernel allocation that fails returns `ENOMEM` instead of panicking.
+`fat put` writes in an order that leaves the old file or the new one
+whole after a reset.
+
+**`mkdir -p` with a full path** (`mkdir -p /tmp/www`) made the
+directory with a nonsense mode, and left a directory with a nonsense
+name and no permissions in the current one. It makes what it is asked
+for now, every missing level of it.
+
+**`mmbedit`** colours V8's keywords, `THREAD` and `SQL` among them,
+saves the screen at the Print Screen key, and pages up without leaving
+a blank top row.
+
+**What behaves differently:**
+
+* `MM.VER` and `MM.INFO(VERSION)` are 8.000005, where they were 0.3
+* `PLAY VOLUME 50` sets the left channel alone, as a PicoMite does;
+  `PLAY VOLUME 30, 70` sets each
+* `PIXEL()` after `MAP` reads MMBasic's fixed colours, not the live
+  palette's
+* `ON KEY k` no longer fires for a `k` typed before it was armed
+* a bare `FRAMEBUFFER CLOSE` closes every buffer, and a `MODE` change
+  drops the layer
+* `JSON$` follows V8's path rules: `arr[0]` returns its value
+* the music a program started with `PLAY MP3`, `WAV`, `FLAC` or
+  `MODFILE` stops when the program ends, however it ends, as on a
+  PicoMite. It played on, and its player made `remount / ro` refuse
+  until it was killed
+* a `BLIT` of width 0 draws nothing, where it was an error
+* `DRAW3D LIGHT` lights each face from its own vertex
+* `/etc/wifi.conf`'s `auth` must be a digit, 0 to 3
+* C programs: a failed call returns -1, a TLS `write` sends at most one
+  2,048-byte record, and structures may be laid out differently
+
+**PETSCII Robots wants `THUMB_BUDGET=70000` now.** The runtime's data
+has grown and its music player is a block bigger, and at 120000 Robots
+no longer fits beside it. Build it with
+
+```
+# cd /root/MMBasic/robots
+# THUMB_BUDGET=70000 cc robots.bas
+```
+
+and see [When a program will not start](#thumb-budget) for the numbers.
+
+**Two older faults that a big program could meet:**
+
+* a program with more than about a thousand functions, structures and
+  arrays, the runtime's included, stopped the compiler with "narg": a
+  type could name only the first 1024 of its 2048 symbols. It names
+  all of them now
+* a helper such as `PLAY MODFILE`'s player or `LOAD IMAGE`'s decoder
+  inherited every file its program had open, and a big program left it
+  too few of its own sixteen: the music never started. A helper now
+  starts with only its input and output
+
+**Not on this machine yet.** `THREAD` translates, and `THREAD START`
+stops the program with "Threads are not available on this machine
+yet"; `OPEN "COM..."` and `LIST SERIAL PORTS` translate and stop with
+"Serial ports are not available on this machine". Both run on a PC,
+in pc3host.
 
 ## New in v0.30
 
@@ -2065,6 +2203,12 @@ loop; here there is no idle loop to do it in, and no cost when there is
 nothing to play. A translated benchmark measured **89% of its full
 speed** with a track playing.
 
+**The music stops when the program does,** however it ends: `END`,
+an error, Ctrl-C or `kill`, as a PicoMite stops it at the end of a
+program. Only `kill -9` leaves the player running, and a `kill` of its
+pid (`ps` shows it) stops it. Music started from the shell, as in
+`playmp3 song.mp3 &`, belongs to no program and plays on.
+
 `PLAY WAV` and `PLAY FLAC` are the same statement with a different
 decoder behind it, and behave the same way in every respect — they do
 not wait, `PLAY STOP` stops them, and `PLAY VOLUME` sets their level.
@@ -2112,8 +2256,9 @@ certainly over.
 
 `PLAY VOLUME left, right` takes 0 to 100 for each channel and is
 remembered, so every later `PLAY` uses it until it is changed again.
-As on a PicoMite, a level left out stays as it was: `PLAY VOLUME 50`
-sets the left channel alone, and `PLAY VOLUME , 50` the right.
+As on a PicoMite, `PLAY VOLUME 50` sets the left channel alone and
+leaves the right as it was. To change the right, give both: a
+PicoMite refuses `PLAY VOLUME , 50` ("Invalid syntax").
 `PLAY SOUND` and `PLAY TONE` play the two levels as given. `PLAY MP3`,
 `PLAY WAV`, `PLAY FLAC` and `PLAY MODFILE` have one level for both
 channels, and take the louder of the two. Out-of-range values are
@@ -3811,45 +3956,46 @@ compiler takes all the native code it can get, which is what you want
 right up until the program stops fitting.
 
 ```
-# THUMB_BUDGET=120000 cc prog.bas
+# THUMB_BUDGET=70000 cc prog.bas
 ```
 
 PETSCII Robots is the worked example. **To play it:**
 
 ```
 # cd /root/MMBasic/robots
-# THUMB_BUDGET=120000 cc robots.bas
+# THUMB_BUDGET=70000 cc robots.bas
 # ./robots.bc
 ```
 
 The budget is not optional for Robots. Measured on the machine with
-this release (the uncapped row with v0.29):
+this release (the `BCODE_ONLY` row with v0.29):
 
 | build | `robots.bc` | blocks | |
 |-------|-------------|--------|--|
-| uncapped | 200,783 | 76 | refused |
-| `THUMB_BUDGET=130000` | 195,375 | 74 | starts, then stops |
-| `THUMB_BUDGET=120000` | 192,593 | 73 | runs |
+| `THUMB_BUDGET=120000` | 195,815 | 77 | refused |
+| `THUMB_BUDGET=110000` | 192,801 | 76 | refused |
+| `THUMB_BUDGET=80000` | 182,057 | 73 | starts, then stops |
+| `THUMB_BUDGET=70000` | 178,591 | 72 | runs |
 | `BCODE_ONLY=1` | ~107,000 | far fewer | runs, 2.7× slower |
 
 Robots needs more headroom than its own size: `Load image` and
-`Play modsample` each start a helper *while the game is running*, and
-that helper wants eleven blocks. So the program has to leave eleven
-free beside itself, and when it does not the message names the
+`Play modfile` each start a helper *while the game is running*, and
+the music player wants twelve blocks. So the program has to leave
+twelve free beside itself, and when it does not the message names the
 program as the neighbour:
 
 ```
 # ./robots.bc
-exec: pid 677 needs 11 blocks, 10 free beside a 74-block neighbour (pool 84)
+exec: pid 369 needs 12 blocks, 11 free beside a 73-block neighbour (pool 84)
 
-Error: not enough memory to start it
+Error: Could not play the MOD file
 ```
 
-That is the 130000 build (140000 before v0.30): it changes mode, finds no room for the helper
-behind its first picture, and is back at the prompt before anything is
-drawn. Up to v0.28, 140000 left room; this release's runtime is 477
-bytes bigger, which is one block. A program that spawns nothing can use
-the pool right up to the line.
+That is the 80000 build: it plays until its first music, finds no room
+for the player beside it, and stops. Up to v0.28, 140000 left room;
+v0.29 needed 130000 and v0.30 120000. At v0.31 the runtime's data has
+grown and the music player is a block bigger, so 70000. A program that
+spawns nothing can use the pool right up to the line.
 
 **How to choose a number.** Start high and come down. The budget is
 spent **first-come, in the order the functions appear in the file** —
@@ -4155,7 +4301,7 @@ A Pico Computer 2 has no radio — those pins are its SD card and LED —
 and the same kernel runs on both. It will tell you:
 
     # wifi
-    no radio (Pico Computer 2)
+    no radio on this board
 
 ## Joining a network
 
@@ -4345,8 +4491,9 @@ through its own address:
 
 ## When it does not work
 
-**`no radio (Pico Computer 2)`** — the machine has no Wi-Fi. Nothing to
-be done.
+**`no radio on this board`**, or **`NETIOC_UP: No such device`** from
+`wifi -f` — the machine has no Wi-Fi: a Pico Computer 2, or an Olimex
+RP2350pc. Nothing to be done.
 
 **`NETIOC_STATUS: Not a typewriter`** — the kernel has no networking in
 it. From v0.18 there is only one kernel and it always does, so this
@@ -4665,7 +4812,8 @@ tell you there is no radio.
 ## The clock, and housekeeping
 
 ```
-# setdate                      show the time
+# date                         show the time
+# setdate                      set the time from the DS3231, silently
 # setdate -w                   write the system time to the DS3231
 # setdate -u                   ask for a new one
 # df                           space
