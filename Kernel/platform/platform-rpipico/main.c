@@ -247,7 +247,18 @@ void syscall_handler(struct svc_frame* eh)
     /* Was "= 1" - a typo, never cleared. Harmless while nothing consumed
      * u_insys asynchronously, fatal to the PendSV preempt check. */
     udata.u_insys = 0;
-    eh->r0 = udata.u_retval;
+    /*
+     * A failed call returns -1, with the error beside it - FUZIX's rule
+     * everywhere: the z80's library stub sets errno and returns -1, and
+     * the 6809's kernel puts -1 in X.  Some calls report a failure in
+     * u_error alone and return what they have: read() and write() go
+     * through readwrite(), which returns u_done, so a socket read that
+     * failed came back as 0 - end of file to its caller - and a write
+     * that failed with EPIPE as 0 bytes written.  The library's stub
+     * (syscall_ret.S) stores r1 in errno and returns r0, so this is
+     * the whole fix, for every binary already on a card.
+     */
+    eh->r0 = udata.u_error ? (uint32_t)-1 : udata.u_retval;
     eh->r1 = udata.u_error;
 }
 

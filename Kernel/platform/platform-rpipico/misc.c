@@ -248,6 +248,11 @@ int plt_dev_ioctl(uarg_t request, char *data)
     if (request == GFXIOC_GETPIXEL)
     {
         uint32_t v = (uint32_t)data;
+        /* GFX_GETPIXEL_FIXED: the colour MMBasic's PIXEL() reads, fixed
+         * for each index whatever MAP has done; without it the screen's,
+         * which SAVE IMAGE writes (pico_ioctl.h) */
+        if (v & GFX_GETPIXEL_FIXED)
+            return display_gfx_pixel_read(v & 0x3FF, (v >> 10) & 0x1FF);
         return display_gfx_getpixel(v & 0x3FF, (v >> 10) & 0x1FF);
     }
     if (request == GFXIOC_RECT)
@@ -318,6 +323,54 @@ int plt_dev_ioctl(uarg_t request, char *data)
                                   gb.bg < 0 ? -1
                                             : display_gfx_map((uint32_t)gb.bg),
                                   gb.bits);
+    }
+    if (request == GFXIOC_WARP)
+    {
+        /* FRAMEBUFFER WARPH, WARPV, AFFINE and SPAN (display_warp.c).
+         * The arrays are read where they lie, as GFXIOC_PIXELS's are:
+         * each one the command uses blessed by valaddr_r for its n
+         * elements, and word aligned, because the 64-bit ones are read
+         * with LDRD, which faults on an unaligned address even on this
+         * core.  The slots the command does not use are cleared, so
+         * nothing else is read.  display_warp.c checks every value. */
+        struct gfx_warp g;
+        int used, i;
+        usize_t bytes;
+
+        if (uget(data, &g, sizeof(g)))
+            return -1;
+        used = g.op == GFX_WARPH ? 2 : g.op == GFX_WARPV ? 1 :
+               g.op == GFX_AFFINE ? 4 : g.op == GFX_SPAN ? 2 : 0;
+        bytes = (usize_t)g.n *
+                ((g.op == GFX_AFFINE || g.op == GFX_SPAN) ? 8 : 4);
+        for (i = 0; i < 4; i++) {
+            if (i >= used)
+                g.a[i] = NULL;
+            else if (g.a[i] != NULL && bytes &&
+                     (((uintptr_t)g.a[i] & 3) ||
+                      valaddr_r(g.a[i], bytes) != bytes)) {
+                udata.u_error = EFAULT;
+                return -1;
+            }
+        }
+        if (display_gfx_warp(udata.u_ptab, &g)) {
+            udata.u_error = EINVAL;
+            return -1;
+        }
+        return 0;
+    }
+    if (request == GFXIOC_RESIZE)
+    {
+        /* BLIT RESIZE (display_warp.c), which checks it all */
+        struct gfx_resize gz;
+
+        if (uget(data, &gz, sizeof(gz)))
+            return -1;
+        if (display_gfx_resize(udata.u_ptab, &gz)) {
+            udata.u_error = EINVAL;
+            return -1;
+        }
+        return 0;
     }
     if (request == GFXIOC_FBOPEN)
     {
@@ -1141,6 +1194,43 @@ int plt_dev_ioctl(uarg_t request, char *data)
         /* 1 when certificates are checked from now on, 0 when they
            are not, so the caller can say which without guessing. */
         return netlw_tls_verifying();
+    }
+    if (request == NETIOC_SCAN)
+    {
+        /* root, as NETIOC_UP: the first scan brings the radio up */
+        extern int pc3_net_scan(void);
+        int r;
+
+        if (esuper())
+            return -1;
+        r = pc3_net_scan();
+        if (r == 0)
+            return 0;
+        udata.u_error = (r == PC3_NET_ENODEV) ? ENODEV : EIO;
+        return -1;
+    }
+    if (request == NETIOC_SCANRD)
+    {
+        /* One result at a time through the stack and uput: 44 bytes
+           here rather than a buffer, and the last call made says
+           whether the scan is still running. */
+        extern int pc3_net_scan_read(struct net_scan_ent *, unsigned,
+                                     unsigned, int *);
+        struct net_scanrd rq;
+        struct net_scan_ent e;
+        int active;
+
+        if (uget(data, &rq, sizeof(rq)))
+            return -1;
+        for (rq.got = 0; ; rq.got++) {
+            if (pc3_net_scan_read(&e, (unsigned)rq.from + rq.got,
+                                  rq.got < rq.max, &active) != 1)
+                break;
+            if (uput(&e, rq.ent + rq.got, sizeof(e)))
+                return -1;
+        }
+        rq.active = (uint8_t)active;
+        return uput(&rq, data, sizeof(rq));
     }
 #endif
     return -1;

@@ -266,8 +266,9 @@ struct gfx_info {
  * the live palette (display_gfx_getpixel), which SAVE IMAGE writes.
  * With GFX_GETPIXEL_FIXED in data, the colour MMBasic's PIXEL() reads
  * instead: in MODE 7 and 8 a fixed colour for each index, whatever MAP
- * has done (display_gfx_pixel_read).  pc3d honours the flag; the
- * board's kernel takes only x and y, and reads as without it. */
+ * has done (display_gfx_pixel_read).  pc3d and the board's kernel both
+ * honour it (the board's from 2026-12-02; an older one takes only x and
+ * y, and reads as without it). */
 #define GFXIOC_GETPIXEL 0x0011
 #define GFX_GETPIXEL_FIXED 0x01000000
 
@@ -1322,6 +1323,40 @@ struct net_ca {
 };
 
 #define NETIOC_TLSCA	0x0043		/* struct net_ca */
+
+/*
+ * The networks in reach: MMBasic's WEB SCAN, through "wifi scan".
+ *
+ * NETIOC_SCAN starts a scan and returns at once.  If the radio has not
+ * been brought up it is first, which is NETIOC_UP's few hundred
+ * milliseconds; one already running is left to finish, not restarted.
+ * The results arrive as the pump runs the driver, so the caller sleeps
+ * between reads.  The kernel keeps the first report of each SSID, as
+ * the WebMite does, up to NET_SCAN_MAX, until the next scan.
+ *
+ * NETIOC_SCANRD copies them from number `from` on, at most `max`, into
+ * ent[] and says how many in `got`; `active` is 1 while the scan is
+ * still running.  Read until a call gives active 0: everything is in by
+ * then, so got 0 with active 0 is the end.
+ */
+#define NET_SCAN_MAX	100
+struct net_scan_ent {
+	char ssid[33];		/* NUL terminated; "" for a hidden network */
+	uint8_t auth;		/* the driver's auth_mode, WEB SCAN's "sec:" */
+	int16_t rssi;		/* dBm */
+	uint16_t channel;
+	uint8_t bssid[6];
+};
+struct net_scanrd {
+	struct net_scan_ent *ent;	/* room for max */
+	uint16_t from;
+	uint16_t max;
+	uint16_t got;		/* out */
+	uint8_t active;		/* out */
+	uint8_t pad;
+};
+#define NETIOC_SCAN	0x0047		/* no argument */
+#define NETIOC_SCANRD	0x0048		/* struct net_scanrd */
 
 /* net_cyw43.c returns these rather than setting udata.u_error itself:
  * it cannot include the kernel headers (see the file comment), so

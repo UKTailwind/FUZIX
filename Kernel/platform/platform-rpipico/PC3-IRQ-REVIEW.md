@@ -236,3 +236,32 @@ here, so a live shell is the datapoint that matters — and the keyboard
 typing. `SIE_STATUS=0x50800205`, `INT_EP_CTRL=0x06` (the one Corsair
 keyboard's two HID interfaces; Fuzix claims a single keyboard and ignores
 the rest by design, so that is a complete enumeration).
+
+## Addendum 2026-12-02: PicoMite 83ca493
+
+For a PicoMite report of every device on a PC3's hub stopping after a while
+(a keyboard/mouse dongle, a gamepad and a USB serial adapter; worse with
+the mouse moving fast), not reproduced there either:
+
+- `usb/hcd_rp2040.patch` — an RX timeout **stops and fails EPX only when
+  EPX has a transaction on the wire**. `RX_TIMEOUT` is shared with the
+  interrupt polls the controller makes by itself, and 0.21 wrote
+  `STOP_TRANS` for every one, also with EPX idle, while the controller was
+  polling the devices behind the hub; 0.20 never wrote it for a timeout.
+  The grace window is also **closed by a new SETUP**: usbh runs one control
+  transfer at a time, and one can end without a completion (its device
+  closed), which left the window open for the next transfer to find
+  expired at its first timeout.
+- `usb/hub.patch` (new) — after a hub or port **over-current** the ports,
+  or the port, are powered again once it is over; a port the hub
+  **disabled** for an error, its device still connected, is enumerated
+  again. Stock acknowledged both changes and left the ports dead. Built
+  from the patch like the others; its code is in flash (`hub_pc3.c.o` in
+  `linker_overrides/default_text_excludes.incl`).
+
+On the board (COM55, a keyboard behind the hub), the old and new RX-timeout
+treatments, each with counters, three boots each: the hub and the keyboard
+mounted every time, and in 75 s no RX timeout of any kind and no CRC,
+bit-stuff or overflow latch. So on this rig the two do not differ; the
+change matters only when a device misses polls. The hub's recovery paths
+were not made to run (they need an over-current or a port error).

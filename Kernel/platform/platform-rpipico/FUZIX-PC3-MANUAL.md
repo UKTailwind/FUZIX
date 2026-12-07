@@ -1,7 +1,7 @@
 ---
 title: "Fuzix for the Pico Computer"
 subtitle: "Unix and BBC BASIC on the Pico Computer 2 and 3"
-date: "Release v0.30 — October 2026"
+date: "Release v0.31 — December 2026"
 geometry: margin=2.2cm
 toc: true
 numbersections: true
@@ -66,6 +66,144 @@ Headline specification as configured here:
   MMBasic translator in front of it — both run on the machine itself
 * MMBasic's own full-screen editor, `mmbedit`, so BASIC is written,
   translated, compiled and run without leaving the machine
+
+## New in v0.31
+
+Flash the new `fuzix.uf2` **and** write the new card image: both have
+changed.
+
+**The translator follows the PicoMite to V8.** `mmbc` has been brought
+up to the PicoMite firmware's V8 betas, and `MM.VER` answers
+8.000005, the PicoMite version it follows; the Fuzix release is the
+boot banner's. New in this release:
+
+* `LIBRARY LOAD`, whole-array assignment `a() = b()`, `#INCLUDE` and
+  `#DEFINE`, `DIM ... AS`, a nested structure assigned whole, and
+  `OPTION PICOMITE` and `OPTION MILLISECONDS`
+* `DRAW3D`, the PicoMite's 3D engine, whole
+* `FRAMEBUFFER WARPH`, `WARPV`, `AFFINE` and `SPAN`, and `BLIT RESIZE`,
+  run by the kernel: 0.9 to 8.9 ms for a MODE 2 screen
+* `MEMORY COPY` and `MEMORY SET`, `PEEK(VAR v, n)`, `BASE$`, `MATH
+  CLAMP`, and `MATH SCALE` and `ADD` between float and integer arrays
+* `RESOLUTION 640`, `RESTORE` with an expression, `TIME$ = n`, and a
+  command's name used as a variable, as in `font = 3`
+* `SAVE PNG`, `SAVE COMPRESSED IMAGE`, `OPTION PRINTSCREEN`, `TILEMAP
+  LOAD`, `SPRITE(B)` and the PicoMite's October sprite fixes, image
+  slots 1 to 8, and `DefineFont` 1 to 16
+* `PLAY MODSAMPLE`'s rate, pan and `LOOP`, and `PLAY MODSAMPLE CHANGE`
+  and `STOP`
+* `MM.INFO(HEAP)`, `(PIN n)`, `(PSRAM SIZE)`, `(FONT)`, `(BBC BUFFER)`,
+  `(FCOLOUR)` and `(BCOLOUR)`; `MM.INFO$(LCDPANEL)`, `(SYSTEM I2C)`,
+  `(SDCARD)` and `(USBDRIVE)`
+
+**Fixes a correct program can see:**
+
+* a `FOR` or `DO` opened and closed inside a single-line `IF` is
+  translated as MMBasic runs it
+* `DIR$` looks in the directory its spec names; `A:/` is the drive's top
+* `PEEK(INTEGER)` of an array no longer stops with "Address not
+  divisible by 8": arrays and structures are laid out as gcc lays them
+  out, an `INTEGER` array 8-aligned
+* `FORMAT$` gives exactly the firmware's digits
+* a `PAUSE` with a `SETTICK` armed wakes when the tick is due
+* `cc1` combined the constants of `x + 35200.0 + 2.0` as bit patterns
+  and compiled it as `x`; it no longer regroups a floating sum (C
+  programs too)
+
+**Pictures.** `SAVE IMAGE` writes the PicoMite's compressed BMPs, a
+MODE 2 screen in 3 to 4K where it took 230K, and adds `.bmp` to a name
+with none; `saveimage -p` writes a PNG. `loadpng` takes 8-bit RGB, grey
+and grey with alpha, crops a large picture and takes the image offsets.
+`loadjpg` decodes progressive JPEGs, the kind most cameras and web sites
+make, holding the picture in PSRAM: 1920 x 1080 loads, 4000 x 3000 is
+refused. V4 and V5 BMPs read their colour masks.
+
+**Sound.** `PLAY VOLUME left, right` keeps the two channels apart in
+the synthesiser, and a `PLAY VOLUME` before the first note counts.
+`PLAY BBC SOUND` and `ENVELOPE` play through the synthesiser BBC BASIC
+uses, and the BBC note queues are 16 deep, BBC BASIC's too.
+
+**The network.** A large TLS download no longer stalls, a TLS write
+larger than one record no longer panics the kernel, `tlsca` no longer
+breaks open connections, and reads and writes of 64K are right.
+`wifi scan` and `WEB SCAN` list the networks in reach. `WEB CONNECT`
+with no arguments rejoins a dropped link. The web server keeps a
+request that arrives in pieces and gives a slow client 5 seconds
+without progress, not 5 seconds in all. `dig`'s answers were two bytes
+off and are right. C programs get `send`, `recv`, `shutdown`,
+`getpeername` and `getsockname`.
+
+**USB.** A low-speed mouse behind the hub no longer stops every USB
+device, a device plugged in later can no longer take the keyboard's
+input, and a hub's ports are powered again after an over-current. Two
+faults that panicked now print one line: "USB: stale buffer arming ...
+cleared" and "USB: no endpoint left ... too many USB devices".
+
+**The kernel.** PSRAM runs at the speed its datasheet gives (94.5 MHz,
+where 126 MHz overran a part rated for 109), and a board without PSRAM
+no longer hangs the boot. The Olimex RP2350pc is recognised. A failed
+system call returns -1 with `errno` set, as Fuzix means it to, and a
+kernel allocation that fails returns `ENOMEM` instead of panicking.
+`fat put` writes in an order that leaves the old file or the new one
+whole after a reset.
+
+**`mkdir -p` with a full path** (`mkdir -p /tmp/www`) made the
+directory with a nonsense mode, and left a directory with a nonsense
+name and no permissions in the current one. It makes what it is asked
+for now, every missing level of it.
+
+**`mmbedit`** colours V8's keywords, `THREAD` and `SQL` among them,
+saves the screen at the Print Screen key, and pages up without leaving
+a blank top row.
+
+**What behaves differently:**
+
+* `MM.VER` and `MM.INFO(VERSION)` are 8.000005, where they were 0.3
+* `PLAY VOLUME 50` sets the left channel alone, as a PicoMite does;
+  `PLAY VOLUME 30, 70` sets each
+* `PIXEL()` after `MAP` reads MMBasic's fixed colours, not the live
+  palette's
+* `ON KEY k` no longer fires for a `k` typed before it was armed
+* a bare `FRAMEBUFFER CLOSE` closes every buffer, and a `MODE` change
+  drops the layer
+* `JSON$` follows V8's path rules: `arr[0]` returns its value
+* the music a program started with `PLAY MP3`, `WAV`, `FLAC` or
+  `MODFILE` stops when the program ends, however it ends, as on a
+  PicoMite. It played on, and its player made `remount / ro` refuse
+  until it was killed
+* a `BLIT` of width 0 draws nothing, where it was an error
+* `DRAW3D LIGHT` lights each face from its own vertex
+* `/etc/wifi.conf`'s `auth` must be a digit, 0 to 3
+* C programs: a failed call returns -1, a TLS `write` sends at most one
+  2,048-byte record, and structures may be laid out differently
+
+**PETSCII Robots wants `THUMB_BUDGET=70000` now.** The runtime's data
+has grown and its music player is a block bigger, and at 120000 Robots
+no longer fits beside it. Build it with
+
+```
+# cd /root/MMBasic/robots
+# THUMB_BUDGET=70000 cc robots.bas
+```
+
+and see [When a program will not start](#thumb-budget) for the numbers.
+
+**Two older faults that a big program could meet:**
+
+* a program with more than about a thousand functions, structures and
+  arrays, the runtime's included, stopped the compiler with "narg": a
+  type could name only the first 1024 of its 2048 symbols. It names
+  all of them now
+* a helper such as `PLAY MODFILE`'s player or `LOAD IMAGE`'s decoder
+  inherited every file its program had open, and a big program left it
+  too few of its own sixteen: the music never started. A helper now
+  starts with only its input and output
+
+**Not on this machine yet.** `THREAD` translates, and `THREAD START`
+stops the program with "Threads are not available on this machine
+yet"; `OPEN "COM..."` and `LIST SERIAL PORTS` translate and stop with
+"Serial ports are not available on this machine". Both run on a PC,
+in pc3host.
 
 ## New in v0.30
 
@@ -1194,14 +1332,13 @@ into an entry number. That rule is bit extraction — one bit of red, two
 of green, one of blue — and it does **not** depend on the palette, so
 remapping never moves where new drawing lands.
 
-On a PC, `PIXEL(x, y)` takes no notice of remapping either: in `MODE 2`
-and `MODE 3` it gives a fixed colour for the entry the pixel holds,
+`PIXEL(x, y)` takes no notice of remapping either: in `MODE 2` and
+`MODE 3` it gives a fixed colour for the entry the pixel holds,
 MMBasic's own — `&H004000` and `&H008000` for the two mid greens — so
 what a program drew reads back the same whatever the palette shows,
-even faded to black. The board's kernel does not do this yet: there
-`PIXEL()` gives the colour the screen shows, through the palette as
-`MAP` left it. `SAVE IMAGE` and `SAVE PNG` write the colours the screen
-shows on both.
+even faded to black. (On the board, a kernel from before 2 December
+2026 gives the colour the screen shows instead.) `SAVE IMAGE` and
+`SAVE PNG` write the colours the screen shows.
 
 `MAP` needs a 16-colour mode; in `MODE 1` it is an error.
 
@@ -1513,7 +1650,7 @@ LOOP WHILE INKEY$ = ""
 | `FRAMEBUFFER MERGE [colour] [, B]` | framebuffer 2 over `F` onto the screen; with no 2, the layer over `F` |
 | `FRAMEBUFFER CLOSE [F` \| `L` \| `2` \| `T]` | give one back; `CLOSE` alone gives them all back |
 | `FRAMEBUFFER WAIT` | wait for the top of the frame |
-| `FRAMEBUFFER WARPH`, `WARPV`, `AFFINE`, `SPAN` | every row or column of one buffer moved, turned or cut on the way to another (on a PC: [below](#raster)) |
+| `FRAMEBUFFER WARPH`, `WARPV`, `AFFINE`, `SPAN` | every row or column of one buffer moved, turned or cut on the way to another ([below](#raster)) |
 
 Everything that draws follows `WRITE`, `CLS` included — so `CLS` while
 writing to `F` clears the buffer and leaves the picture on the screen
@@ -1701,9 +1838,9 @@ sections on raster effects describe them, and the PicoMite's
 `MATH ADD` and `MATH CLAMP` from a float array into an integer one,
 which is how such a program makes its tables. They work in `MODE 2` and
 `MODE 3`; `MODE 1` is refused ("Not available in mode 1"). The pixels
-are moved by the display server on a PC; the board's kernel does not
-have them yet, and a program there is told "FRAMEBUFFER WARPH is not
-available on this machine".
+are moved by the kernel on the board and by the display server on a PC,
+with the same code, so the two draw the same picture. On the board a
+whole `MODE 2` screen takes 1 to 9 ms, depending on the command.
 
     BLIT RESIZE from, to, sx, sy, sw, sh, dx, dy, dw, dh [, transparent]
 
@@ -1711,9 +1848,10 @@ scales the `sw`×`sh` rectangle at `sx, sy` of one buffer onto the
 `dw`×`dh` rectangle at `dx, dy` of another, leaving out pixels of the
 `transparent` colour (0 to 15, -1 for none, the default). A source not
 inside the screen is "Number out of bounds"; a width or height below 1
-draws nothing. On the board it is "BLIT RESIZE is not available on this
-machine". `BLIT FRAMEBUFFER` and `BLIT FLASH` with a width or height
-below 1 draw nothing too, as on a PicoMite.
+draws nothing. `from` and `to` may be the same buffer, overlapping or
+not; the board then copies the source first, into memory it borrows
+for the call. `BLIT FRAMEBUFFER` and `BLIT FLASH` with a width or
+height below 1 draw nothing too, as on a PicoMite.
 
 ## Tiles and their sprites: `TILEMAP`
 
@@ -1981,6 +2119,14 @@ Binning costs nothing extra: every MCU still has to be decoded, because
 a JPEG stream cannot be seeked into — only the drawing is reduced. A
 320×240 photograph draws in about 0.45 s either way.
 
+Progressive JPEG files load too, as on the RP2350 PicoMite (V8.00.00b5).
+Their scans each carry part of every block, so the whole picture's
+coefficients are read into a store before anything is drawn: 3 bytes a
+pixel for the usual 4:2:0 file (4 for 4:2:2, 6 for 4:4:4, 2 for
+greyscale), taken from PSRAM. A 1920×1080 photograph fits; a 4000×3000
+one does not, and is refused with "not enough memory for this
+progressive JPEG". Baseline files need no store.
+
 `mode` is the dither argument. It is *parsed and ignored*, for the
 reason given under `LOAD IMAGE`: error diffusion wants rows of signed
 error per channel, and this program runs while your BASIC program is
@@ -2057,6 +2203,12 @@ loop; here there is no idle loop to do it in, and no cost when there is
 nothing to play. A translated benchmark measured **89% of its full
 speed** with a track playing.
 
+**The music stops when the program does,** however it ends: `END`,
+an error, Ctrl-C or `kill`, as a PicoMite stops it at the end of a
+program. Only `kill -9` leaves the player running, and a `kill` of its
+pid (`ps` shows it) stops it. Music started from the shell, as in
+`playmp3 song.mp3 &`, belongs to no program and plays on.
+
 `PLAY WAV` and `PLAY FLAC` are the same statement with a different
 decoder behind it, and behave the same way in every respect — they do
 not wait, `PLAY STOP` stops them, and `PLAY VOLUME` sets their level.
@@ -2104,8 +2256,9 @@ certainly over.
 
 `PLAY VOLUME left, right` takes 0 to 100 for each channel and is
 remembered, so every later `PLAY` uses it until it is changed again.
-As on a PicoMite, a level left out stays as it was: `PLAY VOLUME 50`
-sets the left channel alone, and `PLAY VOLUME , 50` the right.
+As on a PicoMite, `PLAY VOLUME 50` sets the left channel alone and
+leaves the right as it was. To change the right, give both: a
+PicoMite refuses `PLAY VOLUME , 50` ("Invalid syntax").
 `PLAY SOUND` and `PLAY TONE` play the two levels as given. `PLAY MP3`,
 `PLAY WAV`, `PLAY FLAC` and `PLAY MODFILE` have one level for both
 channels, and take the louder of the two. Out-of-range values are
@@ -2876,7 +3029,7 @@ the sub-keyword decides the type, not the `$`.
 |---|---|
 | `DEVICE` | `"Fuzix"`, or `"PicoMitePC"` on a PC |
 | `PLATFORM` | `"PC3"` or `"PC2"`; `"RP2350PC"` on an Olimex RP2350pc; `"PC3"` on a PC |
-| `VERSION` | as `MM.VER`: the PicoMite version the translator follows, 8.000003 for V8.00.00b3 (the Fuzix release is in the boot banner) |
+| `VERSION` | as `MM.VER`: the PicoMite version the translator follows, 8.000005 for V8.00.00b5 (the Fuzix release is in the boot banner) |
 | `PATH` | the directory the running program was started from, ending in `/` |
 | `CURRENT` | the program's own file name |
 | `DRIVE` | always `"A:"` — see below |
@@ -3391,11 +3544,29 @@ The `OPTION TCP SERVER PORT 80` and `OPTION UDP SERVER PORT n`
 spellings are accepted as aliases, so a WebMite listing runs
 unedited.
 
-`WEB CONNECT` with no arguments checks the link and raises
-`WIFI not connected` if the radio has no address — the same gate the
-WebMite applies. With arguments — `WEB CONNECT ssid$, pass$` — it
+`WEB CONNECT` with no arguments does nothing if the radio has an
+address. Otherwise it rejoins the network in `/etc/wifi.conf`, as
+`wifi -f` does, and raises `WIFI not connected` if that fails; a
+program can call it to get a dropped link back, as on the WebMite
+(which rejoins the network its options saved). With arguments —
+`WEB CONNECT ssid$, pass$` — it
 joins that network for this run, without saving anything;
 `/etc/wifi.conf` remains the owner of the boot-time answer.
+
+`WEB SCAN` lists the networks in reach, after a line saying
+`Performing wifi scan`, one line each in the WebMite's format:
+
+    ssid: MYNETWORK                        rssi:  -61 chan:   6 mac: xx:xx:xx:xx:xx:xx sec: 5
+
+Each name appears once, with the first report of it. `WEB SCAN a%()`
+puts the lines in the LONGSTRING `a%()` instead, each ending CR LF,
+with `a%(0)` the length; `Array too small` if they do not fit (one
+byte is kept spare, as on the WebMite) or `a%()` has fewer than two
+elements. It needs no connection, and runs `wifi scan` underneath,
+so it needs root, as joining does. A scan takes a second or two and
+is one pass: a weak network can be in one list and not the next. On a
+PC, and on a Pico Computer 2, there is no radio to scan with: the
+list is empty.
 
 ### UDP
 
@@ -3483,6 +3654,14 @@ LONGSTRING, `WEB TRANSMIT CODE conn, n` sends a bare status,
 spaces, idle connections are reaped, and the interrupt fires between
 statements of whatever the main program is doing.
 
+**A send to a slow client is not cut off.** `SEND` and the `TRANSMIT`s
+wait as long as the client keeps taking data. They give up only after
+5 s in which nothing has been taken, as a PicoMite now does, or at
+once if the client has gone. When they do, `WEB TCP SEND` stops the
+program with "LWIP send data timeout" (an error `ON ERROR` can catch).
+The `TRANSMIT`s end the transfer and close the connection; `TRANSMIT
+FILE` raises the same error if not even its header could go.
+
 ### Serving a page with live values: `WEB TRANSMIT PAGE`
 
     WEB TRANSMIT PAGE a%, "index.html"
@@ -3569,7 +3748,7 @@ never in a program listing.
 
 ### What is not there
 
-`WEB MQTT`, the `STREAM` client forms, and `WEB SCAN` are not
+`WEB MQTT` and the `STREAM` client forms are not
 translated yet; each is refused by name at translate time, never
 silently accepted. The WebMite's hardware edge counters — `SETPIN
 FIN/CIN/PIN`, the flow-meter path — **work** (see the `SETPIN`
@@ -3777,45 +3956,46 @@ compiler takes all the native code it can get, which is what you want
 right up until the program stops fitting.
 
 ```
-# THUMB_BUDGET=120000 cc prog.bas
+# THUMB_BUDGET=70000 cc prog.bas
 ```
 
 PETSCII Robots is the worked example. **To play it:**
 
 ```
 # cd /root/MMBasic/robots
-# THUMB_BUDGET=120000 cc robots.bas
+# THUMB_BUDGET=70000 cc robots.bas
 # ./robots.bc
 ```
 
 The budget is not optional for Robots. Measured on the machine with
-this release (the uncapped row with v0.29):
+this release (the `BCODE_ONLY` row with v0.29):
 
 | build | `robots.bc` | blocks | |
 |-------|-------------|--------|--|
-| uncapped | 200,783 | 76 | refused |
-| `THUMB_BUDGET=130000` | 195,375 | 74 | starts, then stops |
-| `THUMB_BUDGET=120000` | 192,593 | 73 | runs |
+| `THUMB_BUDGET=120000` | 195,815 | 77 | refused |
+| `THUMB_BUDGET=110000` | 192,801 | 76 | refused |
+| `THUMB_BUDGET=80000` | 182,057 | 73 | starts, then stops |
+| `THUMB_BUDGET=70000` | 178,591 | 72 | runs |
 | `BCODE_ONLY=1` | ~107,000 | far fewer | runs, 2.7× slower |
 
 Robots needs more headroom than its own size: `Load image` and
-`Play modsample` each start a helper *while the game is running*, and
-that helper wants eleven blocks. So the program has to leave eleven
-free beside itself, and when it does not the message names the
+`Play modfile` each start a helper *while the game is running*, and
+the music player wants twelve blocks. So the program has to leave
+twelve free beside itself, and when it does not the message names the
 program as the neighbour:
 
 ```
 # ./robots.bc
-exec: pid 677 needs 11 blocks, 10 free beside a 74-block neighbour (pool 84)
+exec: pid 369 needs 12 blocks, 11 free beside a 73-block neighbour (pool 84)
 
-Error: not enough memory to start it
+Error: Could not play the MOD file
 ```
 
-That is the 130000 build (140000 before v0.30): it changes mode, finds no room for the helper
-behind its first picture, and is back at the prompt before anything is
-drawn. Up to v0.28, 140000 left room; this release's runtime is 477
-bytes bigger, which is one block. A program that spawns nothing can use
-the pool right up to the line.
+That is the 80000 build: it plays until its first music, finds no room
+for the player beside it, and stops. Up to v0.28, 140000 left room;
+v0.29 needed 130000 and v0.30 120000. At v0.31 the runtime's data has
+grown and the music player is a block bigger, so 70000. A program that
+spawns nothing can use the pool right up to the line.
 
 **How to choose a number.** Start high and come down. The budget is
 spent **first-come, in the order the functions appear in the file** —
@@ -4121,7 +4301,7 @@ A Pico Computer 2 has no radio — those pins are its SD card and LED —
 and the same kernel runs on both. It will tell you:
 
     # wifi
-    no radio (Pico Computer 2)
+    no radio on this board
 
 ## Joining a network
 
@@ -4132,8 +4312,10 @@ own comments and you replace one line:
 
 Three fields: the SSID, the key, and the authentication type — `0`
 open, `1` WPA-TKIP, `2` WPA2-AES, `3` WPA2 mixed. **`2` is what almost
-every home network wants.** If the SSID or the password contains a
-space you cannot use this file; use the command form below instead.
+every home network wants.** The type is that one digit: a word such as
+`wpa2` is refused, rather than quietly taken as `0`. If the SSID or the
+password contains a space you cannot use this file; use the command
+form below instead.
 
 The file holds a password in plain text. It ships mode 600 and `wifi`
 complains if it finds otherwise, but anyone who can read the card can
@@ -4156,7 +4338,8 @@ Without the file:
 
     # wifi MYNETWORK MYPASSWORD          joins, without saving anything
     # wifi                               reports what the radio is doing
-    # wifi -d                            disconnect
+    # wifi scan                          lists the networks in reach
+    # wifi down                          disconnect
 
 **Bringing the radio up stops the machine for about half a second.**
 The kernel uploads 230 KB of firmware to the chip, and a Fuzix system
@@ -4238,6 +4421,10 @@ refused rather than made. To go back:
     # tlsca -n
     TLS: certificates are NOT checked
 
+Either one affects only the connections made after it. One already
+open, a download running in another program for instance, carries on
+as it started.
+
 **Which authorities you need is not guessable.** The bundle carries
 ten roots covering Let's Encrypt, Google, DigiCert, Amazon, SSL.com
 and Sectigo, which between them cover most of the web — but sites move
@@ -4304,8 +4491,9 @@ through its own address:
 
 ## When it does not work
 
-**`no radio (Pico Computer 2)`** — the machine has no Wi-Fi. Nothing to
-be done.
+**`no radio on this board`**, or **`NETIOC_UP: No such device`** from
+`wifi -f` — the machine has no Wi-Fi: a Pico Computer 2, or an Olimex
+RP2350pc. Nothing to be done.
 
 **`NETIOC_STATUS: Not a typewriter`** — the kernel has no networking in
 it. From v0.18 there is only one kernel and it always does, so this
@@ -4439,7 +4627,9 @@ screen show through instead. `cutoff` is the alpha above which a pixel
 counts as opaque.
 
 `loadjpg` decodes a block at a time, so its memory does not grow with
-the picture. `loadpng` does not work that way — it inflates the whole
+the picture — except for a progressive file, whose coefficients it
+stores in the PSRAM arena first (see `LOAD JPG`). `loadpng` does not
+work that way — it inflates the whole
 image first, because PNG filters refer to the row above — so it takes
 the big buffers from the PSRAM arena and costs the process pool nothing.
 
@@ -4604,7 +4794,8 @@ tell you there is no radio.
 # wifi                         what the radio is doing
 # wifi -f                      join the network in /etc/wifi.conf
 # wifi MYSSID MYKEY            join without using the file
-# wifi -d                      disconnect
+# wifi scan                    the networks in reach
+# wifi down                    disconnect
 # ntpdate -s time.cloudflare.com   set the clock (-s, or it only prints)
 # ping -c 4 8.8.8.8            ICMP, with round-trip times
 # dig example.com              look up a name
@@ -4621,7 +4812,8 @@ tell you there is no radio.
 ## The clock, and housekeeping
 
 ```
-# setdate                      show the time
+# date                         show the time
+# setdate                      set the time from the DS3231, silently
 # setdate -w                   write the system time to the DS3231
 # setdate -u                   ask for a new one
 # df                           space

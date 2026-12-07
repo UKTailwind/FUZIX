@@ -61,18 +61,13 @@
          io_rw_32  *ep_reg  = dpram_int_ep_ctrl(ep->interrupt_num);
          io_rw_32  *buf_reg = dpram_int_ep_buffer_ctrl(ep->interrupt_num);
          const bool done    = rp2usb_xfer_continue(ep, ep_reg, buf_reg, 0, tu_edpt_dir(ep->ep_addr) == TUSB_DIR_IN);
-@@ -327,14 +354,39 @@
+@@ -327,13 +354,45 @@
    if (status & USB_INTS_ERROR_RX_TIMEOUT_BITS) {
      usb_hw_clear->sie_status = USB_SIE_STATUS_RX_TIMEOUT_BITS;
  
 -    const uint32_t sie_ctrl = (usb_hw->sie_ctrl & SIE_CTRL_BASE_MASK) | USB_SIE_CTRL_STOP_TRANS_BITS;
 -    usb_hw->sie_ctrl        = sie_ctrl;
 -    // while (usb_hw->sie_ctrl & USB_SIE_CTRL_STOP_TRANS_BITS) {}
--
--    // Even if STOP_TRANS bit is clear, controller maybe in middle of retrying and may re-raise timeout once extra time
--    // Only handle if epx is active, don't carry more epx transfer since STOP_TRANS is raced and not safe.
--    if (epx->state == EPSTATE_ACTIVE) {
--      xfer_complete_isr(epx, XFER_RESULT_FAILED, false);
 +    /* PC3: grace period for control-pipe RX timeouts (see the note at
 +     * pc3_rx_timing above).  EP0 only, within a bounded window: do not stop
 +     * or fail the transfer - leave it armed and let the SIE retry, so a
@@ -87,29 +82,38 @@
 +      }
 +      pc3_in_grace = (time_us_32() - pc3_rx_start_us) < 1000000u; // 1 s ceiling
 +    }
-+
-+    if (!pc3_in_grace) {
+ 
+-    // Even if STOP_TRANS bit is clear, controller maybe in middle of retrying and may re-raise timeout once extra time
+-    // Only handle if epx is active, don't carry more epx transfer since STOP_TRANS is raced and not safe.
+-    if (epx->state == EPSTATE_ACTIVE) {
++    /* PC3 (PicoMite 83ca493): stop only a transaction EPX has on the wire.
++     * RX_TIMEOUT is shared with the interrupt endpoints the controller polls
++     * by itself, so with EPX idle the timeout is one of those polls - a
++     * device behind the hub that did not answer, which the controller polls
++     * again at its next interval.  Stock wrote STOP_TRANS regardless, with
++     * nothing of EPX's to stop, while the controller may already be in its
++     * next poll, perhaps a low-speed one through the hub (0.20 never wrote
++     * it for a timeout at all). */
++    if (!pc3_in_grace && epx->state == EPSTATE_ACTIVE) {
 +      const uint32_t sie_ctrl = (usb_hw->sie_ctrl & SIE_CTRL_BASE_MASK) | USB_SIE_CTRL_STOP_TRANS_BITS;
 +      usb_hw->sie_ctrl        = sie_ctrl;
 +      // while (usb_hw->sie_ctrl & USB_SIE_CTRL_STOP_TRANS_BITS) {}
 +
 +      // Even if STOP_TRANS bit is clear, controller maybe in middle of retrying and may re-raise timeout once extra time
-+      // Only handle if epx is active, don't carry more epx transfer since STOP_TRANS is raced and not safe.
-+      if (epx->state == EPSTATE_ACTIVE) {
-+        /* PC3: the stopped transfer's buffer is still armed (AVAIL set) -
-+         * the controller never completed it.  Left there, the next EPX
-+         * transfer - usbh's retry of this very request - is refused by
-+         * bufctrl_write32 with "buf_ctrl already available", which is a
-+         * panic.  epx_save_context() clears it for the switch case; do
-+         * the same for the failure case.  Seen at every boot on an
-+         * RP2350 host behind a hub (a status-stage IN timing out). */
-+        usbh_dpram->epx_buf_ctrl = 0;
-+        xfer_complete_isr(epx, XFER_RESULT_FAILED, false);
-+      }
++      // Don't carry more epx transfer since STOP_TRANS is raced and not safe.
++
++      /* PC3: the stopped transfer's buffer is still armed (AVAIL set) -
++       * the controller never completed it.  Left there, the next EPX
++       * transfer - usbh's retry of this very request - is refused by
++       * bufctrl_write32 with "buf_ctrl already available", which is a
++       * panic.  epx_save_context() clears it for the switch case; do
++       * the same for the failure case.  Seen at every boot on an
++       * RP2350 host behind a hub (a status-stage IN timing out). */
++      usbh_dpram->epx_buf_ctrl = 0;
+       xfer_complete_isr(epx, XFER_RESULT_FAILED, false);
      }
    }
- 
-@@ -502,6 +554,15 @@
+@@ -502,6 +561,15 @@
          *ep_reg           = 0;
        }
  
@@ -125,7 +129,7 @@
        ep->max_packet_size = 0; // mark as unused
      }
    }
-@@ -537,7 +598,13 @@
+@@ -537,7 +605,13 @@
    } else {
      ep = edpt_alloc();
    }
@@ -140,7 +144,7 @@
  
    const uint8_t  ep_addr         = ep_desc->bEndpointAddress;
    const uint16_t max_packet_size = tu_edpt_packet_size(ep_desc);
-@@ -551,6 +618,13 @@
+@@ -551,6 +625,13 @@
  
    if (ep->transfer_type != TUSB_XFER_INTERRUPT) {
      ep->dpram_buf = usbh_dpram->epx_data;
@@ -154,7 +158,7 @@
    } else {
      // from 15 interrupt endpoints pool
      uint8_t int_idx;
-@@ -560,7 +634,14 @@
+@@ -560,7 +641,14 @@
          break;
        }
      }
@@ -170,3 +174,18 @@
      assert(ep_desc->bInterval > 0);
  
      //------------- dpram buf -------------//
+@@ -668,6 +756,14 @@
+ 
+   rp2usb_critical_enter();
+ 
++  /* PC3 (PicoMite 83ca493's epx_retire): a new control transfer, so any
++   * EP0 RX-timeout grace window still open belongs to one that is over.
++   * A completion closes it (xfer_complete_isr), but a control transfer can
++   * also end without one - its device closed (hcd_device_close only marks
++   * the endpoint idle, and leaves address 0 alone).  Left open, the window
++   * would be found expired at this transfer's first timeout and fail it. */
++  pc3_rx_timing = false;
++
+   // Copy data into setup packet buffer (usbh only schedules one setup at a time)
+   for (uint8_t i = 0; i < 8; i++) {
+     usbh_dpram->setup_packet[i] = setup_packet[i];

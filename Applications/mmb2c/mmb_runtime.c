@@ -4209,6 +4209,11 @@ static int mm_tty_safe;                 /* the exit and signal guards are on */
  * the louder problem. */
 static const int mm_raw_sigs[] = { SIGINT, SIGQUIT, SIGTERM, SIGHUP };
 
+/* What stops the music player this program started, so that a program
+ * stopped while it holds the console stops its music too.  Set by
+ * mm_play_guard, further down; null until a player has been started. */
+static void (*mm_play_exit)(void);
+
 /*
  * Give the console back, then die exactly as we would have died.
  *
@@ -4230,6 +4235,8 @@ static void mm_raw_onsig(int sig)
      * do. */
     mm_gflush();
     mm_raw_release();
+    if (mm_play_exit)
+        mm_play_exit();
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -4913,6 +4920,24 @@ MMINTEGER mm_play_stop(void)
 static pid_t mm_pipe_pid = -1;
 
 #ifndef _WIN32
+/*
+ * A helper starts with stdin, stdout and stderr and nothing else.  A
+ * child inherits every descriptor its parent has open, and a big
+ * program holds many - several of the runtime's parts keep a /dev/sys
+ * of their own - so the helper could be left too few of the process's
+ * 16 for its own opens: PETSCII Robots' playmod opened the MOD file and
+ * then found /dev/sys refused with EMFILE, and the music never started
+ * (0.31's board test).  No helper takes a descriptor from its parent;
+ * each opens what it needs by name (playmod its control FIFO too).
+ */
+static void mm_child_fds(void)
+{
+    int fd;
+
+    for (fd = 3; fd < 32; fd++)
+        close(fd);
+}
+
 int mm_run_pipe(void)
 {
     int fds[2];
@@ -4947,6 +4972,7 @@ int mm_run_pipe(void)
             dup2(fds[1], 1);
             close(fds[1]);
         }
+        mm_child_fds();
         execvp(mm_run_argv[0], mm_run_argv);
         _exit(errno == ENOMEM ? 126 : 127);
     }
@@ -5129,6 +5155,7 @@ MMINTEGER mm_run_exec(void)
         return -1;
     }
     if (pid == 0) {
+        mm_child_fds();
         execvp(mm_run_argv[0], mm_run_argv);
         /* Only reached if exec failed, and WHY is worth carrying
            back: 127 is the shell's "not found", and reporting that
@@ -5192,6 +5219,7 @@ static void mm_ps_run(char *const argv[])
             dup2(fd, 1);
             dup2(fd, 2);
         }
+        mm_child_fds();
         execvp(argv[0], argv);
         _exit(127);
     }
@@ -5294,6 +5322,7 @@ MMINTEGER mm_run_bg(void)
         return -1;
     }
     if (pid == 0) {
+        mm_child_fds();
         execvp(mm_run_argv[0], mm_run_argv);
         _exit(errno == ENOMEM ? 126 : 127);
     }
@@ -5605,6 +5634,73 @@ MMINTEGER mm_bbc_free(MMINTEGER chan)
 
 static pid_t mm_play_pid;               /* the player THIS program started */
 
+#ifndef _WIN32
+/*
+ * The music stops when the program does, however it ends, as the
+ * PicoMite's END stops its audio (CloseAudio).  It played on before:
+ * Ctrl-C out of a game left its tune running, and the player's control
+ * FIFO, which it holds open for writing, made `remount / ro` refuse
+ * ("busy") until the player was found and killed by hand.
+ *
+ * Only the player THIS program started, never whatever owns the sound:
+ * music the user started from the shell is not ours to stop.  waitpid
+ * first, because a child we have not collected cannot have had its pid
+ * given to anyone else, and one that has already finished is collected
+ * and left alone.  A child still running is 0 from POSIX's WNOHANG but
+ * -1 with EINTR from Fuzix's, whose wait loop breaks out that way: so
+ * anything but the pid (gone) or ECHILD (not ours) is signalled.  The
+ * first version tested for 0 alone and stopped nothing on the board.
+ * SIGINT is PLAY STOP's own signal, which playmp3 and playmod catch to
+ * close tidily.  waitpid and kill are both safe in a signal handler,
+ * which is where kill reaches this from.  (Ctrl-C reaches the player
+ * itself as well: the terminal signals the whole process group.)
+ *
+ * kill -9 is the one way out that runs nothing; the player outlives
+ * that as anything would, and `kill` stops it.
+ */
+static const int mm_play_sigs[] = { SIGINT, SIGQUIT, SIGTERM, SIGHUP };
+
+static void mm_play_end(void)
+{
+    pid_t r;
+
+    if (mm_play_pid > 0) {
+        r = waitpid(mm_play_pid, NULL, WNOHANG);
+        if (r == 0 || (r < 0 && errno != ECHILD))
+            kill(mm_play_pid, SIGINT);
+    }
+    mm_play_pid = 0;
+}
+
+static void mm_play_onsig(int sig)
+{
+    mm_play_end();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void mm_play_guard(void)
+{
+    static int armed;
+    unsigned i;
+    void (*old)(int);
+
+    mm_play_exit = mm_play_end;         /* mm_raw_onsig calls it */
+    if (armed)
+        return;
+    armed = 1;
+    atexit(mm_play_end);
+    /* A signal that is ignored stays ignored (`prog &`), and one that
+     * mm_raw_onsig already handles stays with it: it calls mm_play_exit.
+     * If mm_raw_hold comes later it replaces this handler the same way. */
+    for (i = 0; i < sizeof(mm_play_sigs) / sizeof(mm_play_sigs[0]); i++) {
+        old = signal(mm_play_sigs[i], mm_play_onsig);
+        if (old != SIG_DFL)
+            signal(mm_play_sigs[i], old);
+    }
+}
+#endif
+
 MMINTEGER mm_play_start(void)
 {
     MMINTEGER pid;
@@ -5620,8 +5716,12 @@ MMINTEGER mm_play_start(void)
         return -1;
     }
     pid = mm_run_bg();
-    if (pid > 0)
+    if (pid > 0) {
         mm_play_pid = (pid_t)pid;
+#ifndef _WIN32
+        mm_play_guard();
+#endif
+    }
     return pid;
 }
 

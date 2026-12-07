@@ -28,8 +28,20 @@
    symbols can describe a struct, an array or a function, and a program
    with more wrapped into the class bits.  A PC build (PC_TABLES) has no
    board to fit, so its type word is 32 bits with the class at the top
-   and 27 bits of index: the same rules at a different width. */
-#ifdef PC_TABLES
+   and 27 bits of index: the same rules at a different width.
+
+   The armm0 compiler takes the wide word too - the board's own passes,
+   hosted on a 32-bit ARM where a type is an `unsigned` of 32 bits
+   anyway, and the host gate builds sized like them.  Its 2048 symbols
+   (compiler.h) never fitted ten bits: a function type made after the
+   1024th symbol pointed at another symbol, which had no argument list,
+   and cc1 stopped with "narg".  PETSCII Robots crossed the line when
+   0.31's runtime headers grew (0.31's board test), and the tables stay
+   as they were. */
+#if defined(PC_TABLES) || defined(CPU_armm0)
+#define WIDE_TYPES
+#endif
+#ifdef WIDE_TYPES
 #define INFO(x)		(((x) >> 3) & 0x7FFFFFF)
 
 #define CLASS(x)	((x) & 0xC0000000)
@@ -51,7 +63,7 @@
 #define IS_FLOATING(x)	(IS_ARITH(x) && !IS_INTARITH(x))
 
 #define C_SIMPLE	0x0000
-#ifdef PC_TABLES
+#ifdef WIDE_TYPES
 #define C_STRUCT	0x40000000
 #define C_FUNCTION	0x80000000
 #define C_ARRAY		0xC0000000

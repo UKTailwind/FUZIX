@@ -149,7 +149,7 @@ Read these before writing anything; they are all short.
 | `utils/ripple.c` | per-pixel drawing versus a shadow buffer |
 | `utils/bmtest.c` | `GFXIOC_BITMAP` and `GFXIOC_RECT`, verified by readback |
 | `utils/saveimage.c`, `loadimage.c` | reading and writing the screen |
-| `utils/loadjpg.c` | picojpeg, a block at a time - memory that does not grow with the picture |
+| `utils/loadjpg.c` | picojpeg, a block at a time - memory that does not grow with the picture; a progressive file's coefficient store comes from `PSRAMIOC_ALLOC` |
 | `utils/loadpng.c`, `upng_pc3.c` | upng, which must inflate the whole image, so it uses a PSRAM arena; and its `-s` mode, which writes a sprite to stdout for another process to read |
 | `utils/memprobe.c` | how much memory a process can actually have |
 | `utils/allocbench.c` | the cost of a PSRAM arena allocation |
@@ -807,6 +807,27 @@ close(fd);
 
 `AF_INET` only. `SOCK_STREAM`, `SOCK_DGRAM` and `SOCK_RAW` all work —
 `ping` is a raw socket. Servers work: `bind`, `listen`, `accept`.
+`send`, `recv`, `sendto`, `recvfrom`, `getsockname` and `getpeername`
+are there too.
+
+**Errors are the usual ones.** A call that fails returns -1 and sets
+`errno`. A `read` that returns 0 means the other end has closed.
+`read`, `write` and `send` may move less than you asked for, so loop
+until it is all done. Reads and writes of 64K or more are fine: each
+call takes up to 65,535 bytes. The failures worth knowing:
+- `socket` and `connect` give `ENETDOWN` when the network is not up;
+- they give `ENOBUFS` when the stack is out of memory;
+- `connect` gives `ECONNREFUSED` when the far end refuses;
+- a `write` after the far end has gone gives `EPIPE`, and also raises
+  `SIGPIPE`, which ends the program unless it does
+  `signal(SIGPIPE, SIG_IGN)` first, as any network program should.
+
+**`shutdown` closes one direction.** `shutdown(fd, SHUT_WR)` sends
+your end's FIN and keeps the connection open for reading: it is how a
+client says "that was the whole request" and then reads the answer.
+After it, a `write` fails with `EPIPE`. `SHUT_RD` makes further reads
+return 0, and `SHUT_RDWR` does both. `close` is still what frees the
+socket.
 
 ## What is missing, and what to do instead
 
@@ -882,8 +903,32 @@ poll `NETIOC_STATUS` rather than expecting `NETIOC_UP` to mean
 returns `ENODEV` without powering anything, because those pins are that
 board's SD chip select and LED.
 
+The networks in reach (root, as `NETIOC_UP` is; no connection needed):
+
+```c
+struct net_scan_ent ent[8];
+struct net_scanrd rq;
+unsigned seen = 0;
+
+ioctl(sys, NETIOC_SCAN, 0);              /* starts it, or joins one running */
+do {
+    memset(&rq, 0, sizeof(rq));
+    rq.ent = ent; rq.from = seen; rq.max = 8;
+    ioctl(sys, NETIOC_SCANRD, &rq);      /* rq.got entries from 'from' */
+    seen += rq.got;                      /* ... use ent[0..rq.got-1] */
+    if (rq.got == 0 && rq.active)
+        usleep(100000);
+} while (rq.active || rq.got);
+```
+
+Each SSID appears once, with its first report: name, `rssi` in dBm,
+`channel`, `bssid`, and `auth` as the driver gives it. The scan takes a
+second or two; `rq.active` goes to 0 only after the last result is in
+the table, so a read that finds it 0 and gets nothing has everything.
+`utils/wifi.c`'s `scan()` is the same loop.
+
 Ordinary programs do not need any of this — `wifi -f` has done it
-before your program runs.
+before your program runs, and `wifi scan` prints the scan.
 
 ## TLS
 
@@ -901,11 +946,18 @@ connect(fd, ...);
 The name must be set before `connect`, and it is used twice: as the SNI
 extension in the handshake, and as the name the certificate has to
 match. `connect()` carries an address and nothing else, which is why
-this is an ioctl.
+this is an ioctl. It takes up to 63 characters. A longer name is
+refused with `ENAMETOOLONG` rather than cut short, which would only
+fail the handshake later. The ioctl is accepted on a TLS socket only.
 
 After that it is `read`, `write` and `close` on a descriptor. That is
 deliberate: the same code serves plain TCP and TLS, which is what will
 let `mmbc` emit one implementation for both.
+
+**A TLS `write` sends at most one record**, 2,048 bytes of your data,
+and returns how much it took. A 4K request is two calls: the loop you
+write for any socket already handles it. Reads have no such limit, and
+records of any size up to TLS's 16K arrive whole.
 
 **Certificates are not checked unless a bundle has been loaded** — see
 `tlsca` in the user manual. A program can load one itself:
@@ -920,7 +972,10 @@ int checked = ioctl(sys, NETIOC_TLSCA, &ca);
 The length **must include the terminator**: that is how mbedtls tells
 PEM from DER, and without it the bundle is read as DER and rejected
 whole. `len` of 0 clears the bundle. The call returns 1 if certificates
-are checked from then on and 0 if they are not.
+are checked from then on and 0 if they are not. Loading or clearing a
+bundle affects only the connections made after it. One already open
+keeps the setting it was made with until it closes, so it is safe to
+do while another program is mid-transfer.
 
 A failed certificate surfaces as `ECONNREFUSED` from `connect`, which
 is honest about the outcome and says nothing about the cause. If a

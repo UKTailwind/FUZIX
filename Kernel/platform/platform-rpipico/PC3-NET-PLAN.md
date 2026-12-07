@@ -205,11 +205,19 @@ and a userland tool:
     NETIOC_UP      0x0040   struct net_join    power up, start joining
     NETIOC_STATUS  0x0041   struct net_status  link state, MAC, lease, RSSI
     NETIOC_DOWN    0x0042                      leave
+    NETIOC_SCAN    0x0047                      start a scan (or join one running)
+    NETIOC_SCANRD  0x0048   struct net_scanrd  results from n on; still scanning?
 
     utils/wifi.c:  wifi                     status
                    wifi <ssid> <key> [auth] join and wait for an address
                    wifi -f [file]           join from /etc/wifi.conf (0600)
                    wifi down
+                   wifi scan                the networks in reach
+
+The scan keeps the first report of each SSID, up to 100, in a table
+taken from the PSRAM heap at the first scan; `wifi scan` reads it as it
+fills and stops when the driver says the scan is over (a second or
+two). It is what MMBasic's `WEB SCAN` runs.
 
 **Joining is asynchronous.** `NETIOC_UP` starts the association and
 returns; the waiting is done by `wifi`, polling `NETIOC_STATUS` once a
@@ -511,8 +519,12 @@ ships to someone who mixes versions.
 ### What is not done
 
 `dig` and `gethostbyname` are separate programs with separate copies
-of the DNS wire structs, and only one of them has been fixed - dig
-still mis-parses some answers (codeberg.org came back as 84.140.0.0).
+of the DNS wire structs, and only one of them had been fixed - dig
+mis-parsed answers (codeberg.org came back as 84.140.0.0): on ARM its
+`struct RRtail` is 12 bytes, not the 10 on the wire. FIXED 2026-12-02
+by taking upstream's fixes for both files (a9c3ebbc4, 704995fda), which
+read the record a byte at a time, plus our own fix for dig's name
+compression pointer, which used only the low byte of a 14-bit offset.
 
 The libc resolver is flaky when another program is using the radio:
 `ntpdate pool.ntp.org` failed once in three with a `ping` running and

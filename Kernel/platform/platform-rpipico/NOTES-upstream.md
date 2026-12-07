@@ -124,6 +124,48 @@ clearly worth it - the bare "i_open: bad disk inode" becomes ENFILE,
 The validation half costs a read per inode allocation and arguably
 papers over corruption, so offer it separately and let Alan decide.
 
+Network core and C library, found 2026-12-02 while testing our FUZIX
+#52 on the board.  Fixed on pc3 (130012398, 28e44f182, 866df9f7f and
+the commit with this note).  Check each against upstream before filing
+it as an issue with its repro:
+
+* `Kernel/network.c` sendto: the connected/stream branch
+  (`!is_datagram(s) || args[5] == 0`) returns `netproto_write()`
+  without `udata.u_retval = udata.u_done`.  So `send()` on a connected
+  socket returns 0 though its bytes went.  Repro:
+  `send(fd, req, 38, 0)` returns 0, and the reply still arrives.
+* `Kernel/network.c` shutdown: it tests `udata.u_argn1 > 2`, but libc's
+  `shutdown()` passes `__netcall` one pointer to `args[]`, so `u_argn1`
+  is a register nobody set.  `how` is `udata.u_net.args[2]`.
+* `Library/libs/send.c` and `recv.c` are in no Makefile on any CPU, and
+  `send.c`'s `void *buf` conflicts with `<sys/socket.h>`'s
+  `const void *`.  `<sys/socket.h>` also has no `SHUT_RD`, `SHUT_WR` or
+  `SHUT_RDWR`.
+* `Makefile.armm0` built no `shutdown`, `getpeername` or
+  `getsockname`, though every other CPU's library has them.
+* platform-rpipico `syscall_handler` returns `u_retval` even when
+  `u_error` is set, and fuzixarmm0's `syscall_ret.S` stores `errno`
+  and returns `r0` as is.  So a failed `read()` or `write()` (via
+  `readwrite()`, which returns `u_done`) returns 0, not -1.  The z80's
+  stub and the 6809's kernel both make it -1.  Repro: `write()` on a
+  socket after `shutdown(SHUT_WR)` returns 0 with `errno` EPIPE.
+
+`Applications/netd`, 2026-12-02.  Our dig and gethostbyname fixes were
+already upstream, so pc3 now has upstream's files (a9c3ebbc4 and
+704995fda, codeberg/master as of 2026-12-01).  That replaces the
+gethostbyname.c half of our 8f4c33dfd; its ntpdate.c half stays.  Two
+things are left in upstream's dig.c, the first fixed on pc3:
+
+* `print_name` follows a compression pointer with `buf + *(ptr + 1)`,
+  the low byte of a 14-bit offset, so a name past byte 255 of the reply
+  is read from somewhere else.  Repro: a pointer `C1 2C` (offset 300)
+  prints whatever is at offset 44.
+* `print_entry` builds `type` and `rdlen` as `(ptr[0] << 8) | ptr[1]`
+  from a plain `char *`.  Where `char` is signed (gcc on 68000, among
+  others) a low byte of 0x80 or more sign-extends and the result is
+  wrong: a record of 128 to 255 bytes, for example.  Not ours to fix
+  (ARM's `char` is unsigned); cast through `unsigned char`.
+
 ## Checked and ruled out - do not re-investigate
 
 * **`timer_expired()`** - already fixed upstream in `2696c528a`, using

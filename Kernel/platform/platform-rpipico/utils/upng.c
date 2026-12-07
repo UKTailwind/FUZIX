@@ -1080,6 +1080,20 @@ upng_error upng_header(upng_t *upng)
 	upng->color_depth = upng->source.buffer[24];
 	upng->color_type = (upng_color)upng->source.buffer[25];
 
+	/* A size, and one whose sums fit (PicoMite 1da5d48, from Gerad's 7.00.00
+	   review C8: a huge width wrapped width * bits and width * 4 and made
+	   the buffers tiny).  The firmware streams a row at a time, so it bounds
+	   the width at 16384; this decodes the whole picture, and inflated_size,
+	   size and the RGBA buffer below are 32-bit sums of width, height and
+	   up to 8 bytes a pixel, so the whole picture is bounded too. */
+	if (upng->width == 0 || upng->height == 0 || upng->width > 16384 ||
+	    upng->height > 16384 ||
+	    (unsigned long long)upng->width * upng->height * 8 > 0x7FFFFFFFULL)
+	{
+		SET_ERROR(upng, UPNG_EMALFORMED);
+		return upng->error;
+	}
+
 	/* determine our color format */
 	upng->format = determine_format(upng);
 	if (upng->format == UPNG_BADFORMAT)

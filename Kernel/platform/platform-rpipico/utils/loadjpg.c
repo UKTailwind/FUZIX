@@ -23,6 +23,15 @@
  * the footprint independent of the picture's width.  (upng, which
  * LOAD PNG needs, cannot work this way - see loadpng.c.)
  *
+ * PROGRESSIVE FILES are the exception.  Their scans each carry part of
+ * every block, so picojpeg (the firmware's own copy since PicoMite
+ * c9a1f9c, built with rp2350 defined as the RP2350 firmware builds it)
+ * reads them all first into a store of the picture's coefficients -
+ * 3 bytes a pixel for 4:2:0, 4 for 4:2:2, 6 for 4:4:4, 2 for grey - and
+ * then hands out MCUs as for a baseline file, so everything below is
+ * the same.  The store comes from PSRAM, as loadpng's arena does: 900K
+ * for a 640 x 480 photo.  A file whose store does not fit is refused.
+ *
  * NO DITHERING, for loadimage.c's reason: error diffusion wants two
  * rows of signed error per channel, which is thousands of bytes of a
  * pool a BASIC program is already sitting in.  The mode argument is
@@ -131,6 +140,34 @@ static unsigned char need_bytes(unsigned char *pBuf, unsigned char buf_size,
 	*pBytes_actually_read = (unsigned char)got;
 	return 0;
 }
+
+#ifdef rp2350
+/*
+ * A progressive file's coefficient store (see the top), from PSRAM.
+ * The kernel gives it back when this program exits, so it is never
+ * freed here.  NULL when there is no room: picojpeg then says
+ * PJPG_NOTENOUGHMEM.  pico_ioctl.h's layout, two 32-bit words.
+ */
+#define PSRAMIOC_ALLOC	0x000A
+struct jpg_psram_req {
+	uint32_t len;
+	uint32_t base;
+};
+
+static void *store(unsigned long size, void *data)
+{
+	struct jpg_psram_req rq;
+
+	(void)data;
+	if (size == 0 || size > 0x7FFFF000UL)
+		return NULL;
+	rq.len = (uint32_t)((size + 4095UL) & ~4095UL);
+	rq.base = 0;
+	if (pc3_ioctl(sysfd, PSRAMIOC_ALLOC, &rq) < 0 || rq.base == 0)
+		return NULL;
+	return (void *)(uintptr_t)rq.base;
+}
+#endif
 
 /* ---- output --------------------------------------------------------- */
 
@@ -257,10 +294,15 @@ int main(int argc, char **argv)
 	gHuffVal3 = (uint8_t *)xalloc(256);
 	gInBuf    = (uint8_t *)xalloc(PJPG_MAX_IN_BUF_SIZE);
 
+#ifdef rp2350
+	pjpeg_alloc = store;
+#endif
 	status = pjpeg_decode_init(&info, need_bytes, NULL, 0);
 	if (status) {
 		if (status == PJPG_UNSUPPORTED_MODE)
 			die("progressive JPEG files are not supported");
+		if (status == PJPG_NOTENOUGHMEM)
+			die("not enough memory for this progressive JPEG");
 		fprintf(stderr, "loadjpg: decode_init failed, status %d\n",
 			(int)status);
 		return 1;

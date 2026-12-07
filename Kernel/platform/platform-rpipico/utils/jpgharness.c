@@ -1,6 +1,10 @@
 /* jpgharness - run loadjpg's own code on the host and write a PPM.
  *
- *	cc -o jpgharness jpgharness.c picojpeg.c && ./jpgharness pic.jpg out.ppm
+ *	cc -Drp2350 -o jpgharness jpgharness.c picojpeg.c && ./jpgharness pic.jpg out.ppm
+ *
+ * (-Drp2350 as utils/Makefile builds both halves: progressive files.
+ * Their store comes through PSRAMIOC_ALLOC, a 32-bit address, so on a
+ * 64-bit PC it is mapped low - Linux's MAP_32BIT.)
  *
  * loadjpg cannot be run here - it is an ARM binary that talks to
  * /dev/sys - so this compiles ITS SOURCE with the two system calls it
@@ -21,6 +25,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdarg.h>
+#include <sys/mman.h>
 
 #define HARNESS_W 320
 #define HARNESS_H 240
@@ -32,8 +37,10 @@ static int painted;
 
 #define GFXIOC_INFO	0x000E
 #define GFXIOC_PIXELS	0x0014
+#define H_PSRAMIOC_ALLOC 0x000A
 
 struct h_info { unsigned short width, height, stride; unsigned char bpp, mode; };
+struct h_psram { unsigned int len, base; };
 struct h_pt { short x, y; };
 struct h_batch { unsigned short count, flags; void *items, *colours; };
 
@@ -54,6 +61,19 @@ static int h_ioctl(int fd, unsigned long req, ...)
 		g->stride = HARNESS_W / 2;
 		g->bpp = 4;
 		g->mode = 7;
+		return 0;
+	}
+	if (req == H_PSRAMIOC_ALLOC) {
+		struct h_psram *r = arg;
+		void *p = MAP_FAILED;
+
+#ifdef MAP_32BIT
+		p = mmap(NULL, r->len, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+#endif
+		if (p == MAP_FAILED)
+			return -1;
+		r->base = (unsigned int)(unsigned long)p;
 		return 0;
 	}
 	if (req == GFXIOC_PIXELS) {

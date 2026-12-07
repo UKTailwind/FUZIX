@@ -11,7 +11,10 @@ tlsca \- load the certificate authorities, or stop checking
 loads a bundle of certificate authorities from
 .IR file .
 From then on, a TLS connection whose certificate does not check out is
-refused rather than made.
+refused rather than made.  Loading a bundle, or going back with
+.BR \-n ,
+affects only the connections made after it: one already open carries
+on as it started.
 .SH OPTIONS
 .TP
 .B \-n

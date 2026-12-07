@@ -3714,8 +3714,8 @@ static void do_web(void)
         return;
     }
     if (accept_kw("CONNECT")) {
-        /* No arguments: the WebMite's link gate - error "WIFI not
-         * connected" when the radio has no address.  With ssid$,
+        /* No arguments: rejoin unless joined (#163), from
+         * /etc/wifi.conf - mmg_web_connect_chk.  With ssid$,
          * pass$: wifi(8) joins and waits, NOT persisted -
          * /etc/wifi.conf stays the owner of the boot-time join
          * (PLAN-web.md 12.2). */
@@ -3735,6 +3735,20 @@ static void do_web(void)
         emit(sfmt("mm_run_arg(%s);", ssid));
         emit(sfmt("mm_run_arg(%s);", key));
         emit("mm_run_exec();");
+        return;
+    }
+    if (accept_kw("SCAN")) {
+        /* WEB SCAN [a%()] - the networks in reach, printed or into a
+         * LONGSTRING: "wifi scan" underneath (mmg_web_scan). */
+        struct flat ls;
+
+        cv.uses_net = 1;
+        if (stmt_end()) {
+            emit("mmg_web_scan(NULL, 0);");
+            return;
+        }
+        ls = lsref();
+        emit(sfmt("mmg_web_scan(%s, %s);", ls.ptr, ls.cnt));
         return;
     }
     cv_err("this WEB command is not implemented yet - the family "

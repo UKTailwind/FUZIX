@@ -6345,7 +6345,13 @@ class Conv(object):
                 # carries its literal text (the emit pass sees the
                 # #define's name) - so refused with note(), as the
                 # constant-bounds refusal below is.
-                v = self.expr()
+                # Below '=': in `DIM a$(3) LENGTH 5 = ("x", ...)` the '='
+                # starts the initialiser, which cmd_dim splits off before
+                # it evaluates LENGTH.  A whole expr() read "5 = (...)" as
+                # a comparison and stopped at its first comma, so every
+                # string array with LENGTH and a list was refused - PETSCII
+                # Robots no longer built (0.31's board test).
+                v = self.e_relation()
                 if self.mode == 'decl':
                     n = const_int_value(v[0])
                     if n is None:
@@ -12322,8 +12328,8 @@ class Conv(object):
             self.emit('mmg_web_ping(%s, %s);' % (addr, cnt))
             return
         if self.accept_kw('CONNECT'):
-            # No arguments: the WebMite's link gate - error "WIFI not
-            # connected" when the radio has no address.  With ssid$,
+            # No arguments: rejoin unless joined (#163), from
+            # /etc/wifi.conf - mmg_web_connect_chk.  With ssid$,
             # pass$: wifi(8) joins and waits, NOT persisted -
             # /etc/wifi.conf stays the owner of the boot-time join
             # (PLAN-web.md 12.2).
@@ -12339,6 +12345,16 @@ class Conv(object):
             self.emit('mm_run_arg(%s);' % ssid)
             self.emit('mm_run_arg(%s);' % key)
             self.emit('mm_run_exec();')
+            return
+        if self.accept_kw('SCAN'):
+            # WEB SCAN [a%()] - the networks in reach, printed or into
+            # a LONGSTRING: "wifi scan" underneath (mmg_web_scan).
+            self.uses_net = True
+            if self.stmt_end():
+                self.emit('mmg_web_scan(NULL, 0);')
+                return
+            ptr, cells = self.lsref()
+            self.emit('mmg_web_scan(%s, %s);' % (ptr, cells))
             return
         self.err("this WEB command is not implemented yet - the family "
                  "arrives in stages (PLAN-web.md)")

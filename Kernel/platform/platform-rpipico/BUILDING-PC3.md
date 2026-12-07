@@ -94,7 +94,8 @@ gets on a network is a question for `/etc/wifi.conf`, not for the
 build. It costs the process pool nothing, because lwIP's memory is in
 PSRAM. On a Pico Computer 2 the radio is never powered — those pins
 are that board's SD chip select and LED, and `board_is_pc2()` refuses
-at `NETIOC_UP`, so `wifi` there says "no radio (Pico Computer 2)".
+at `NETIOC_UP`, so `wifi` there says "no radio on this board" (it named
+the PC2 until the Olimex RP2350pc, which has no radio either).
 
 This was briefly a `PC3_NET` cmake option building into `build-net/`.
 Two build directories meant two kernels that look identical on the
@@ -382,7 +383,7 @@ write the card, then:
   `tlsca /etc/ca.pem`, a TLS fetch, `httpd` served from a browser, and
   something from BASIC and from `cc`.
 - **Pico Computer 2** — boot, and check `wifi` says
-  `no radio (Pico Computer 2)` rather than anything else. Then
+  `no radio on this board` rather than anything else. Then
   `sync; remount -n / ro; sync` and confirm the card is clean: the
   radio pins are that board's SD chip select, so a quiet filesystem
   afterwards is the thing being tested.

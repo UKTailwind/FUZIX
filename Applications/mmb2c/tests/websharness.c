@@ -156,6 +156,10 @@ static int cconnect(int port)
 /* exchanges 5 and 6: a SEND bigger than every buffer between the two */
 #define SLOWN	(512L * 1024)
 
+/* exchange 7: a request that arrives in two pieces */
+#define POSTHEAD "POST /form HTTP/1.1\r\nContent-Length: 13\r\n\r\n"
+#define POSTBODY "name=fred&x=1"
+
 static long creadall(int fd, char *buf, long max)
 {
     long got = 0;
@@ -259,6 +263,19 @@ static void client(int port)
         setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
         close(fd);
     }
+
+    /* exchange 7: a POST in two pieces, the body 300 ms after its
+       header (PicoMite ee2a448): both must reach the program */
+    fd = cconnect(port);
+    if (write(fd, POSTHEAD, sizeof(POSTHEAD) - 1) != sizeof(POSTHEAD) - 1)
+        _exit(20);
+    usleep(300000);
+    if (write(fd, POSTBODY, sizeof(POSTBODY) - 1) != sizeof(POSTBODY) - 1)
+        _exit(21);
+    n = creadall(fd, buf, sizeof(buf));
+    if (n != 16 || memcmp(buf, "HTTP/1.0 204\r\n\r\n", 16))
+        _exit(22);
+    close(fd);
     _exit(0);
 }
 
@@ -419,6 +436,28 @@ int main(void)
             check("gone-send-fails-at-once", s < 2.0);
             mmg_webs_close(slot + 1);
         }
+    }
+
+    /* exchange 7: the program reads only once the second piece has
+       come too.  The server used to replace the first piece with it,
+       as the WebMite did until ee2a448: the header was lost. */
+    slot = pump_until_trig(3000);
+    check("post-connection", slot >= 0);
+    if (slot >= 0) {
+        int t;
+        const char *want = POSTHEAD POSTBODY;
+        long wl = (long)strlen(want);
+
+        for (t = 0; t < 600; t += 5) {      /* the body arrives */
+            mmg_webs_poll();
+            usleep(5000);
+        }
+        mmg_webs_read(slot + 1, req, 257);
+        check("post-pieces-put-together", req[0] == wl &&
+              memcmp(&req[1], want, (size_t)wl) == 0);
+        mmg_webs_read(slot + 1, req, 257);
+        check("post-read-consumed", req[0] == 0);
+        mmg_webs_code(slot + 1, 204);
     }
 
     if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) ||

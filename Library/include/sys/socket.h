@@ -9,6 +9,11 @@
 #define SOCK_DGRAM	2
 #define SOCK_STREAM	3
 
+/* shutdown()'s how, the kernel's 0-2 (network.c) */
+#define SHUT_RD		0
+#define SHUT_WR		1
+#define SHUT_RDWR	2
+
 
 typedef int socklen_t;
 typedef uint16_t sa_family_t;
