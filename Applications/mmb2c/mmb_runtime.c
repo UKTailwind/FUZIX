@@ -3777,9 +3777,11 @@ void mm_error_here(const char *msg)
  * MMBasic answers MM.VER with its own version, and so does this: the
  * PicoMite version the translator follows (MM_VERSION, mmb_runtime.h),
  * not the Fuzix release, because programs compare it with a firmware
- * version.
+ * version.  The CMM2's is the running firmware's own (CC/cmm2/mmb_cmm2.c).
  */
+#if !defined(CMM2)
 MMFLOAT mm_ver(void) { return MM_VERSION; }
+#endif
 
 static char mm_devbuf[MM_STRSZ];
 

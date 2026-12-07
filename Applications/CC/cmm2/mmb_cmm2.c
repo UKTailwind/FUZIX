@@ -792,6 +792,25 @@ char *mm_lcdpanel(void)
 MMINTEGER mm_rand32(void) { return 0; }
 char *mm_device(void) { return mm_dev_name(0); }
 
+/* MM.VER: the running firmware's, as the interpreter's own programs see it
+   (fun_version), not the PicoMite version the translator follows: the
+   firmware's answer as PRINT has it, nine places, which hold every
+   version's six.  Asked once, as it cannot change while the program runs;
+   MM_VERSION only if the firmware could not say. */
+MMFLOAT mm_ver(void)
+{
+	static MMFLOAT v;
+	char out[256];
+
+	if (v == 0) {
+		if (cmm2->basic_eval("MM.VER", out) == 0)
+			v = (MMFLOAT)strtod(out, NULL);
+		if (v <= 0)
+			v = MM_VERSION;
+	}
+	return v;
+}
+
 /* KEYDOWN: the services' keys_held (0 the count, 1-6 the keys, 7 the
    modifiers, 8 the locks, which it does not give) */
 MMINTEGER mm_keydown(MMINTEGER n)
