@@ -33,6 +33,17 @@ struct psram_req {
  * the one-compile-at-a-time rule means no concurrent claimant. */
 #ifdef MMBC_ARENA_MALLOC
 #define MMBC_ARENA_LEN (3072UL * 1024)
+/* The CMM2's heap is what the loader could lend cc.app, and on a
+ * Generation 1 that is 3M and a little: with Bluetooth on (64K of
+ * MMBasic's heap) the full arena missed by a few hundred bytes, so no
+ * BASIC program translated at all.  The arena is the full size where
+ * the heap has it, else the most it has in steps of MMBC_ARENA_STEP,
+ * down to MMBC_ARENA_MIN (the scratch pool alone is 512K), always with
+ * MMBC_ARENA_KEEP left beside it for stdio's buffers and a page's
+ * text.  A program too big for what there was stops in ar_full(). */
+#define MMBC_ARENA_MIN (1024UL * 1024)
+#define MMBC_ARENA_STEP (64UL * 1024)
+#define MMBC_ARENA_KEEP (32UL * 1024)
 #else
 #define MMBC_ARENA_LEN (2048UL * 1024)
 #endif
@@ -44,15 +55,29 @@ static unsigned char *ar_base;
 
 static void ar_init(void)
 {
+    size_t len;
+    void *keep;
+
     if (ar_cur != NULL)
         return;
-    ar_base = malloc(MMBC_ARENA_LEN);
+    for (len = MMBC_ARENA_LEN; len >= MMBC_ARENA_MIN; len -= MMBC_ARENA_STEP) {
+        ar_base = malloc(len);
+        if (ar_base == NULL)
+            continue;
+        keep = malloc(MMBC_ARENA_KEEP);
+        if (keep != NULL) {
+            free(keep);
+            break;
+        }
+        free(ar_base);
+        ar_base = NULL;
+    }
     if (ar_base == NULL) {
         fprintf(stderr, "mmbc: out of memory\n");
         exit(2);
     }
     ar_cur = ar_base;
-    ar_end = ar_cur + MMBC_ARENA_LEN;
+    ar_end = ar_cur + len;
 }
 #else
 static void ar_init(void)
@@ -75,16 +100,27 @@ static void ar_init(void)
 }
 #endif
 
+/* The program needs more than the arena has. */
+static void ar_full(void)
+{
+#ifdef MMBC_ARENA_MALLOC
+    fprintf(stderr, "mmbc: out of memory: the program needs more than "
+                    "the %luK there was\n",
+            (unsigned long)((ar_end - ar_base) >> 10));
+#else
+    fprintf(stderr, "mmbc: arena exhausted\n");
+#endif
+    exit(2);
+}
+
 static void *ar_carve(size_t n)
 {
     void *p;
 
     ar_init();
     n = (n + 7) & ~(size_t)7;
-    if (ar_cur + n > ar_end) {
-        fprintf(stderr, "mmbc: arena exhausted\n");
-        exit(2);
-    }
+    if (ar_cur + n > ar_end)
+        ar_full();
     p = ar_cur;
     ar_cur += n;
     return p;
@@ -282,10 +318,8 @@ void *xrealloc(void *p, size_t n)
         h = (union ar_hdr *)p - 1;
         old = h->size;
         if ((unsigned char *)p + old == ar_cur) {
-            if ((unsigned char *)p + n > ar_end) {
-                fprintf(stderr, "mmbc: arena exhausted\n");
-                exit(2);
-            }
+            if ((unsigned char *)p + n > ar_end)
+                ar_full();
             ar_cur = (unsigned char *)p + n;
             h->size = n;
             return p;
